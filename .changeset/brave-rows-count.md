@@ -11,6 +11,7 @@ Fix queries that returned or stored wrong data, `DOQB` transactions and skipped 
 - `DOQB.transaction()` uses `transactionSync()`. It always failed before.
 - `beforeQuery` and `afterQuery` run in `PGQB`, D1 batches and D1 transactions. `beforeQuery` also runs in lazy `DOQB` queries.
 - `SelectBuilder` conditions can reuse numbered parameters, such as `?1`.
+- `whereIn()` and `whereNotIn()` work with non-text columns in PostgreSQL.
 - `SelectBuilder` is exported, and the package defines `exports`.
 
 ## Upgrade notes

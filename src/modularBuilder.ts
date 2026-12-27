@@ -283,7 +283,7 @@ export class SelectBuilder<
    *
    * @example
    * qb.select('users').whereIn('role_id', [1, 2]).execute()
-   * // SELECT * FROM users WHERE (role_id) IN (VALUES (?), (?))
+   * // SELECT * FROM users WHERE role_id IN (?, ?)
    */
   whereIn<T extends string | Array<string>, P extends T extends Array<string> ? Primitive[][] : Primitive[]>(
     fields: T,
@@ -523,7 +523,7 @@ export class SelectBuilder<
    *
    * @example
    * qb.select('users').whereNotIn('status', ['banned', 'suspended']).execute()
-   * // SELECT * FROM users WHERE (status) NOT IN (VALUES (?), (?))
+   * // SELECT * FROM users WHERE status NOT IN (?, ?)
    */
   whereNotIn<T extends string | Array<string>, P extends T extends Array<string> ? Primitive[][] : Primitive[]>(
     fields: T,
@@ -536,12 +536,16 @@ export class SelectBuilder<
   }
 
   private _whereInList(operator: 'IN' | 'NOT IN', fields: string | string[], values: Primitive[] | Primitive[][]) {
-    const columns = Array.isArray(fields) ? fields : [fields]
-    const columnsSql = columns.map((column) => renderIdentifier(column, `WHERE ${operator} column`)).join(', ')
-    const rowSql = `(${columns.map(() => '?').join(', ')})`
-    const params = Array.isArray(fields) ? (values.flat() as Primitive[]) : (values as Primitive[])
+    // PostgreSQL treats the parameters of a VALUES list as text, so they can't be compared with other types of columns
+    if (!Array.isArray(fields)) {
+      const column = renderIdentifier(fields, `WHERE ${operator} column`)
+      return this.where(`${column} ${operator} (${values.map(() => '?').join(', ')})`, values as Primitive[])
+    }
 
-    return this.where(`(${columnsSql}) ${operator} (VALUES ${values.map(() => rowSql).join(', ')})`, params)
+    // SQLite only supports lists of rows with VALUES, so each row is compared separately
+    const row = fields.map((field) => `${renderIdentifier(field, `WHERE ${operator} column`)} = ?`).join(' AND ')
+    const rows = values.map(() => `(${row})`).join(' OR ')
+    return this.where(operator === 'IN' ? rows : `NOT (${rows})`, values.flat() as Primitive[])
   }
 
   join(join: SelectAll['join']): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {

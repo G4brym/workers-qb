@@ -921,7 +921,7 @@ describe('Select Builder', () => {
   it('select whereIn single field', async () => {
     const result = new QuerybuilderTest().select('testTable').whereIn('field', [1, 2, 3, 4]).getQueryAll()
 
-    expect(result.query).toEqual('SELECT * FROM testTable WHERE (field) IN (VALUES (?), (?), (?), (?))')
+    expect(result.query).toEqual('SELECT * FROM testTable WHERE field IN (?, ?, ?, ?)')
     expect(result.arguments).toEqual([1, 2, 3, 4])
     expect(result.fetchType).toEqual('ALL')
   })
@@ -941,7 +941,7 @@ describe('Select Builder', () => {
       .getQueryAll()
 
     expect(result.query).toEqual(
-      'SELECT * FROM testTable WHERE (field, test) IN (VALUES (?, ?), (?, ?), (?, ?), (?, ?))'
+      'SELECT * FROM testTable WHERE (field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?)'
     )
     expect(result.arguments).toEqual(['somebody', 1, 'once', 2, 'told', 3, 'me', 4])
     expect(result.fetchType).toEqual('ALL')
@@ -963,7 +963,7 @@ describe('Select Builder', () => {
       .getQueryAll()
 
     expect(result.query).toEqual(
-      'SELECT * FROM testTable WHERE (commited = ?) AND ((field, test) IN (VALUES (?, ?), (?, ?), (?, ?), (?, ?)))'
+      'SELECT * FROM testTable WHERE (commited = ?) AND ((field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?))'
     )
     expect(result.arguments).toEqual([1, 'somebody', 1, 'once', 2, 'told', 3, 'me', 4])
     expect(result.fetchType).toEqual('ALL')
@@ -983,7 +983,7 @@ describe('Select Builder', () => {
       .getQueryAll()
 
     expect(result2.query).toEqual(
-      'SELECT * FROM testTable WHERE ((field, test) IN (VALUES (?, ?), (?, ?), (?, ?), (?, ?))) AND (commited = ?)'
+      'SELECT * FROM testTable WHERE ((field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?) OR (field = ? AND test = ?)) AND (commited = ?)'
     )
     expect(result2.arguments).toEqual(['somebody', 1, 'once', 2, 'told', 3, 'me', 4, 1])
     expect(result2.fetchType).toEqual('ALL')
@@ -1390,7 +1390,7 @@ describe('WHERE convenience methods', () => {
       .whereNotIn('status', ['banned', 'suspended'])
       .getQueryAll()
 
-    expect(result.query).toEqual('SELECT * FROM testTable WHERE (status) NOT IN (VALUES (?), (?))')
+    expect(result.query).toEqual('SELECT * FROM testTable WHERE status NOT IN (?, ?)')
     expect(result.arguments).toEqual(['banned', 'suspended'])
   })
 
@@ -1406,7 +1406,9 @@ describe('WHERE convenience methods', () => {
       )
       .getQueryAll()
 
-    expect(result.query).toEqual('SELECT * FROM testTable WHERE (field, test) NOT IN (VALUES (?, ?), (?, ?))')
+    expect(result.query).toEqual(
+      'SELECT * FROM testTable WHERE NOT ((field = ? AND test = ?) OR (field = ? AND test = ?))'
+    )
     expect(result.arguments).toEqual(['a', 1, 'b', 2])
   })
 

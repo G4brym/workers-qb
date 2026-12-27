@@ -169,6 +169,28 @@ for (const { name, enabled, run } of databases) {
         }))
     })
 
+    describe('lists of numbers', () => {
+      it('filters numeric columns', () =>
+        run(async (qb) => {
+          await seed(qb)
+          const items = qb.select('items').orderBy('n')
+          expect(numbers(await items.whereIn('n', [1, 3]).all())).toEqual([1, 3])
+          expect(numbers(await items.whereNotIn('n', [1, 3]).all())).toEqual([2])
+
+          const rows = [
+            ['a', 2],
+            ['b', 1],
+            ['b', 3],
+          ]
+          expect(numbers(await items.whereIn(['name', 'n'], rows).all())).toEqual([2, 3])
+          expect(numbers(await items.whereNotIn(['name', 'n'], rows).all())).toEqual([1])
+          // The alternatives stay grouped when combined with other conditions
+          expect(numbers(await items.where('n < ?', 3).whereIn(['name', 'n'], rows).all())).toEqual([2])
+          expect(numbers(await items.whereIn(['name', 'n'], rows).where('n < ?', 3).all())).toEqual([2])
+          expect(numbers(await items.where('n = ?', 1).orWhere('n = ?', 3).whereIn('n', [2, 3]).all())).toEqual([3])
+        }))
+    })
+
     describe('count', () => {
       it('counts the rows that the query returns', () =>
         run(async (qb) => {
