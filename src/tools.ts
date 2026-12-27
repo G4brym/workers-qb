@@ -5,6 +5,48 @@ const RAW_QUESTION_MARK = '\u001fworkers_qb_raw_question_mark\u001f'
 const PARAMETER_PATTERN = /\u001eworkers_qb_parameter:(\d+):(\d+)\u001e/g
 const INTERNAL_TOKEN_PATTERN = /\u001fworkers_qb_raw_question_mark\u001f|\u001eworkers_qb_parameter:(\d+):(\d+)\u001e/g
 
+// String literals, quoted identifiers, dollar-quoted strings and comments, whose content must never be rewritten
+const OPAQUE_SQL_PATTERN = new RegExp(
+  [
+    String.raw`\b[eE]'[^'\\]*(?:(?:\\[\s\S]|'')[^'\\]*)*'`,
+    String.raw`'[^']*(?:''[^']*)*'`,
+    String.raw`"[^"]*(?:""[^"]*)*"`,
+    '`[^`]*(?:``[^`]*)*`',
+    String.raw`(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$)[\s\S]*?\1`,
+    String.raw`--[^\n]*(?:\n|$)`,
+    String.raw`/\*[\s\S]*?\*/`,
+  ].join('|'),
+  'g'
+)
+
+/**
+ * Rewrites the executable parts of a SQL string. Literals, quoted identifiers and comments go through `mapOpaque`,
+ * which leaves them untouched by default.
+ */
+export function mapSql(
+  sql: string,
+  mapCode: (code: string) => string,
+  mapOpaque: (opaque: string) => string = (opaque) => opaque
+): string {
+  let result = ''
+  let offset = 0
+  for (const match of sql.matchAll(OPAQUE_SQL_PATTERN)) {
+    result += mapCode(sql.slice(offset, match.index)) + mapOpaque(match[0])
+    offset = match.index + match[0].length
+  }
+  return result + mapCode(sql.slice(offset))
+}
+
+/** Counts the `?` and `?N` placeholders of a SQL string, ignoring question marks inside literals and comments. */
+export function countPlaceholders(sql: string): number {
+  let count = 0
+  mapSql(sql, (code) => {
+    count += code.split('?').length - 1
+    return code
+  })
+  return count
+}
+
 export function renderRawSql(value: string): string {
   return value.replaceAll('?', RAW_QUESTION_MARK)
 }
@@ -128,12 +170,16 @@ export class Query<Result = any, IsAsync extends boolean = true> {
     )
 
     if (dialect === 'postgres') {
-      const maxNumbered = Math.max(
-        0,
-        ...[...statement.matchAll(/[?$](\d+)/g)].map((match) => Number.parseInt(match[1]!, 10))
+      let paramIndex = 0
+      mapSql(statement, (code) => {
+        for (const match of code.matchAll(/[?$](\d+)/g)) {
+          paramIndex = Math.max(paramIndex, Number.parseInt(match[1]!, 10))
+        }
+        return code
+      })
+      statement = mapSql(statement, (code) =>
+        code.replace(/\?(\d+)?/g, (_, index) => (index !== undefined ? `$${index}` : `$${++paramIndex}`))
       )
-      let paramIndex = maxNumbered
-      statement = statement.replace(/\?(\d+)?/g, (_, index) => (index !== undefined ? `$${index}` : `$${++paramIndex}`))
     }
 
     return restoreRawQuestionMarks(statement)
@@ -176,22 +222,13 @@ export class Query<Result = any, IsAsync extends boolean = true> {
       return this.query
     }
 
-    let debugSql = this.statement.replace(PARAMETER_PATTERN, (_, index) =>
-      formatDebugParam(this.arguments?.[Number.parseInt(index, 10) - 1])
-    )
-    const params = [...this.arguments]
-
-    // Replace numbered parameters first (?1, ?2, etc.)
-    debugSql = debugSql.replace(/\?(\d+)/g, (_, num) => {
-      const index = Number.parseInt(num, 10) - 1
-      return formatDebugParam(params[index])
-    })
-
-    // Then replace unnumbered parameters
     let paramIndex = 0
-    debugSql = debugSql.replace(/\?(?!\d)/g, () => {
-      return formatDebugParam(params[paramIndex++])
-    })
+    const debugSql = mapSql(this.statement, (code) =>
+      code.replace(/\u001eworkers_qb_parameter:(\d+):\d+\u001e|\?(\d+)?/g, (_, tokenIndex, numberedIndex) => {
+        const index = tokenIndex ?? numberedIndex
+        return formatDebugParam(this.arguments?.[index !== undefined ? Number.parseInt(index, 10) - 1 : paramIndex++])
+      })
+    )
 
     return restoreRawQuestionMarks(debugSql)
   }
@@ -228,12 +265,22 @@ export class QueryWithExtra<GenericResultWrapper, Result = any, IsAsync extends 
   }
 
   count(): MaybeAsync<IsAsync, CountResult<GenericResultWrapper>> {
-    return this.executeMethod(
+    const result: any = this.executeMethod(
       new Query(this.executeMethod, this.countQuery, this.arguments, FetchTypes.ONE)
-    ) as MaybeAsync<IsAsync, CountResult<GenericResultWrapper>>
+    )
+    return (result instanceof Promise ? result.then(normalizeCount) : normalizeCount(result)) as MaybeAsync<
+      IsAsync,
+      CountResult<GenericResultWrapper>
+    >
   }
 }
 
+// node-postgres returns count(*) as a string, because it is a 64-bit integer
+function normalizeCount(result: any): any {
+  if (typeof result?.results?.total !== 'string') return result
+  return { ...result, results: { ...result.results, total: Number(result.results.total) } }
+}
+
 export function trimQuery(query: string): string {
-  return query.replace(/\s\s+/g, ' ')
+  return mapSql(query, (code) => code.replace(/\s\s+/g, ' '))
 }

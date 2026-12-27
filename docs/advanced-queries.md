@@ -329,7 +329,7 @@ The `SelectBuilder` provides methods to execute the built query and retrieve res
 *   `.execute()`: Executes the query and returns `ArrayResult` or `OneResult` based on the nature of the constructed query (e.g., if `.limit(1)` is used, it might behave like `fetchOne`).
 *   `.all()`: Explicitly executes as `fetchAll` and returns `ArrayResult`.
 *   `.one()`: Explicitly executes as `fetchOne` and returns `OneResult`.
-*   `.count()`: Executes a `COUNT(*)` query based on the current builder configuration (ignoring fields, limit, offset, orderBy) and returns `CountResult`.
+*   `.count()`: Counts the rows that the query returns, ignoring limit, offset and orderBy, and returns `CountResult`. With `groupBy`, `distinct` or set operations, it counts the resulting rows.
 *   `.getQueryAll()`: Returns the `Query` object for the SELECT query (useful for batch operations).
 *   `.getQueryOne()`: Returns the `Query` object for a single-row SELECT query.
 *   `.getOptions()`: Returns the current query builder options object.
@@ -420,6 +420,8 @@ const usersInSpecificRolesMultipleColumns = await qb.select('users')
 
 console.log('Users in specific role and department combinations:', usersInSpecificRolesMultipleColumns.results);
 ```
+
+An empty list of values matches no rows. To skip the filter instead, use `.when(roleIds.length, (q) => q.whereIn('role_id', roleIds))`.
 
 ## WHERE Convenience Methods
 
@@ -513,6 +515,8 @@ const users = await qb.select('users')
   .whereNotIn(['role', 'department'], [['admin', 'IT'], ['manager', 'HR']])
   .execute()
 ```
+
+An empty list of values excludes no rows.
 
 ### OR Conditions: `.orWhere()`
 
@@ -1267,23 +1271,25 @@ const results = await qb.transaction(async (tx) => {
 
 ### Durable Objects Transactions
 
-DOQB uses SQLite transactions synchronously:
+DOQB runs the callback inside `ctx.storage.transactionSync()`. It needs access to the whole storage, so create the query builder with `ctx.storage` instead of `ctx.storage.sql`:
 
 ```typescript
 import { DOQB } from 'workers-qb';
 
-// Inside a Durable Object, use within blockConcurrencyWhile
-this.ctx.blockConcurrencyWhile(() => {
-  qb.transaction((tx) => {
-    tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute();
-    tx.update({
-      tableName: 'inventory',
-      data: { stock: 9 },
-      where: { conditions: 'product_id = ?', params: [1] }
-    }).execute();
-  });
+// Inside a Durable Object
+const qb = new DOQB(this.ctx.storage);
+
+qb.transaction((tx) => {
+  tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute();
+  tx.update({
+    tableName: 'inventory',
+    data: { stock: 9 },
+    where: { conditions: 'product_id = ?', params: [1] }
+  }).execute();
 });
 ```
+
+All changes are rolled back when the callback throws. The callback must be synchronous.
 
 ## Query Hooks
 
@@ -1291,26 +1297,32 @@ Register hooks to intercept queries before or after execution.
 
 ### beforeQuery Hook
 
-Modify queries before execution (e.g., add tenant filters):
+Inspect, modify or cancel queries before execution:
 
 ```typescript
-const tenantId = 'tenant-123';
-
 qb.beforeQuery((query, type) => {
-  if (type === 'SELECT' || type === 'UPDATE' || type === 'DELETE') {
-    // Add tenant filter to all queries
-    query.query = query.query.replace(
-      'WHERE',
-      `WHERE tenant_id = '${tenantId}' AND`
-    );
+  // Refuse to run deletes that would affect the whole table
+  if (type === 'DELETE' && !query.query.includes('WHERE')) {
+    throw new Error('DELETE without WHERE is not allowed');
   }
-  return query;
 });
 ```
 
+The hook runs for every query, including the ones in batches, D1 transactions and lazy queries. Return a query object to replace the original one. Throwing cancels the query, or the whole batch.
+
+**Don't isolate tenants by editing the SQL text in a hook.** A replacement such as `WHERE` → `WHERE tenant_id = 1 AND` does nothing in queries without a `WHERE`, and lets other tenants through in queries with an `OR`. Start from a filtered builder instead:
+
+```typescript
+const usersOfTenant = (tenantId: string) => qb.select('users').where('tenant_id = ?', tenantId);
+
+const admins = await usersOfTenant('tenant-123').where('role = ?', 'admin').all();
+```
+
+`.orWhere()` groups all the previous conditions, including the tenant one, so pass alternatives in a single `.where('a = ? OR b = ?', [...])` when using this pattern.
+
 ### afterQuery Hook
 
-Process results or record metrics after execution:
+Process results or record metrics after execution. The hook must return the result. It doesn't run for lazy queries, whose rows are only read while iterating, and queries in a batch get the duration of the whole batch:
 
 ```typescript
 qb.afterQuery((result, query, duration) => {

@@ -1,0 +1,21 @@
+---
+"workers-qb": minor
+---
+
+Fix queries that returned or stored wrong data, `DOQB` transactions and skipped hooks.
+
+- Multiple row inserts match values by column name instead of position. Rows with different columns now throw.
+- Whitespace and question marks inside string literals, quoted identifiers and comments are preserved. This also fixes migrations with `--` comments.
+- Queries created from the same `SelectBuilder` no longer share their subqueries.
+- `count()` and `paginate()` count the resulting rows of queries with `groupBy`, `having`, `distinct` or set operations. They also work with `orderBy` in PostgreSQL, where the total is now a number.
+- `DOQB.transaction()` uses `transactionSync()`. It always failed before.
+- `beforeQuery` and `afterQuery` run in `PGQB`, D1 batches and D1 transactions. `beforeQuery` also runs in lazy `DOQB` queries.
+- `SelectBuilder` conditions can reuse numbered parameters, such as `?1`.
+- `SelectBuilder` is exported, and the package defines `exports`.
+
+## Upgrade notes
+
+- `whereIn()` with an empty list matches no rows. It used to be ignored, returning every row. Use `.when(ids.length, (q) => q.whereIn('id', ids))` to keep the old behavior.
+- Create the query builder with `new DOQB(ctx.storage)` to use `transaction()`. `new DOQB(ctx.storage.sql)` still works for everything else.
+- Hooks that were registered in `PGQB`, or in a `D1QB` that runs batches, start being called. `afterQuery` hooks must return the result.
+- The CommonJS file is now `dist/index.cjs`. Imports of `workers-qb` aren't affected, but files inside `dist` can no longer be imported directly.

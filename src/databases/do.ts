@@ -1,6 +1,7 @@
 import { QueryBuilder } from '../builder'
 import { FetchTypes } from '../enums'
-import { DOResult, QueryBuilderOptions } from '../interfaces'
+import { InvalidConfigurationError } from '../errors'
+import { DOResult, QueryBuilderOptions, RawQuery } from '../interfaces'
 import { syncLoggerWrapper } from '../logger'
 import { MigrationOptions, syncMigrationsBuilder } from '../migrations'
 import { TableSchema } from '../schema'
@@ -13,13 +14,28 @@ interface SqlStorage {
   Statement: any
 }
 
+interface DurableObjectStorage {
+  sql: SqlStorage
+  transactionSync<T>(callback: () => T): T
+}
+
 export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, DOResult, false> {
   public db: SqlStorage
+  private storage?: DurableObjectStorage
   loggerWrapper = syncLoggerWrapper
 
-  constructor(db: SqlStorage, options?: QueryBuilderOptions<false>) {
+  /**
+   * @param storage - The Durable Object storage (`ctx.storage`). Passing only `ctx.storage.sql` is also supported, but
+   *                  `transaction()` won't be available.
+   */
+  constructor(storage: DurableObjectStorage | SqlStorage, options?: QueryBuilderOptions<false>) {
     super(options)
-    this.db = db
+    if ('transactionSync' in storage) {
+      this.storage = storage
+      this.db = storage.sql
+    } else {
+      this.db = storage
+    }
   }
 
   migrations(options: MigrationOptions) {
@@ -29,14 +45,7 @@ export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
   execute(query: Query<any, false>) {
     const startTime = Date.now()
 
-    // Run beforeQuery hook if registered
-    let processedQuery = { ...query.toObject(), query: query.toStatement('sqlite') }
-    if (this.options.beforeQuery) {
-      const hookResult = this.options.beforeQuery(processedQuery, this._getQueryType(query.query))
-      if (hookResult) {
-        processedQuery = hookResult
-      }
-    }
+    const processedQuery = this._runBeforeQuerySync(query)
 
     const result = this.loggerWrapper(query, this.options.logger, () => {
       let cursor
@@ -74,54 +83,55 @@ export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
     return result
   }
 
-  private _getQueryType(sql: string): 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'RAW' {
-    const trimmed = sql.trim().toUpperCase()
-    if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) return 'SELECT'
-    if (trimmed.startsWith('INSERT')) return 'INSERT'
-    if (trimmed.startsWith('UPDATE')) return 'UPDATE'
-    if (trimmed.startsWith('DELETE')) return 'DELETE'
-    return 'RAW'
+  private _runBeforeQuerySync(query: Query<any, false>): RawQuery {
+    const rawQuery: RawQuery = { ...query.toObject(), query: query.toStatement('sqlite') }
+    return this.options.beforeQuery?.(rawQuery, this._getQueryType(query.query)) || rawQuery
   }
 
   lazyExecute(query: Query<any, false>): Iterable<any> {
+    const processedQuery = this._runBeforeQuerySync(query)
+
     return this.loggerWrapper(query, this.options.logger, () => {
-      const statement = query.toStatement('sqlite')
-      let cursor
-      if (query.arguments) {
-        cursor = this.db.exec(statement, ...query.arguments)
-      } else {
-        cursor = this.db.exec(statement)
-      }
-      return cursor
+      return this.db.exec(processedQuery.query, ...(processedQuery.args ?? []))
     })
   }
 
   /**
    * Execute multiple queries atomically as a transaction.
-   * Uses SQLite's BEGIN/COMMIT/ROLLBACK for atomicity.
-   * Note: This should be called within blockConcurrencyWhile for proper isolation in Durable Objects.
+   * All changes are rolled back if the callback throws.
+   * Requires the query builder to be created with `ctx.storage` instead of `ctx.storage.sql`.
    *
-   * @param callback - A function that receives the query builder and executes queries
+   * @param callback - A synchronous function that receives the query builder and executes queries
    * @returns The return value of the callback
    *
    * @example
    * // Inside a Durable Object
-   * this.ctx.blockConcurrencyWhile(() => {
-   *   qb.transaction((tx) => {
-   *     tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute()
-   *     tx.update({ tableName: 'users', data: { balance: 50 }, where: { conditions: 'id = ?', params: [1] } }).execute()
-   *   })
+   * const qb = new DOQB(this.ctx.storage)
+   *
+   * qb.transaction((tx) => {
+   *   tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute()
+   *   tx.update({ tableName: 'users', data: { balance: 50 }, where: { conditions: 'id = ?', params: [1] } }).execute()
    * })
    */
   transaction<T>(callback: (tx: DOQB<Schema>) => T): T {
-    this.db.exec('BEGIN TRANSACTION')
-    try {
-      const result = callback(this)
-      this.db.exec('COMMIT')
-      return result
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
+    if (!this.storage) {
+      throw new InvalidConfigurationError(
+        'transaction() needs access to the Durable Object storage',
+        'Create the query builder with new DOQB(ctx.storage) instead of new DOQB(ctx.storage.sql).'
+      )
     }
+
+    return this.storage.transactionSync(() => {
+      const result = callback(this)
+      if (result instanceof Promise) {
+        // Throwing rolls back; otherwise, queries executed after the first await would be outside of the transaction
+        result.catch(() => {})
+        throw new InvalidConfigurationError(
+          'The transaction() callback must be synchronous',
+          'DOQB queries are synchronous, so remove async/await from the callback.'
+        )
+      }
+      return result
+    })
   }
 }

@@ -5,15 +5,7 @@ import { Raw } from './tools'
 import { Merge } from './typefest'
 
 export type Primitive =
-  | null
-  | string
-  | number
-  | boolean
-  | bigint
-  | ArrayBuffer
-  | Raw
-  | SelectAll
-  | SelectBuilder<any, any, any>
+  null | string | number | boolean | bigint | ArrayBuffer | Raw | SelectAll | SelectBuilder<any, any, any>
 
 export type QueryLoggerMeta = {
   duration?: number

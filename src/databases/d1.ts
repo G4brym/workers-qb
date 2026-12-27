@@ -1,6 +1,6 @@
 import { QueryBuilder } from '../builder'
 import { FetchTypes } from '../enums'
-import { D1Result, QueryBuilderOptions } from '../interfaces'
+import { D1Result, QueryBuilderOptions, RawQuery } from '../interfaces'
 import { asyncMigrationsBuilder, MigrationOptions } from '../migrations'
 import { TableSchema } from '../schema'
 import { Query } from '../tools'
@@ -25,14 +25,7 @@ export class D1QB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
   async execute(query: Query) {
     const startTime = Date.now()
 
-    // Run beforeQuery hook if registered
-    let processedQuery = { ...query.toObject(), query: query.toStatement('sqlite') }
-    if (this.options.beforeQuery) {
-      const hookResult = await this.options.beforeQuery(processedQuery, this._getQueryType(query.query))
-      if (hookResult) {
-        processedQuery = hookResult
-      }
-    }
+    const processedQuery = await this._runBeforeQuery(query, 'sqlite')
 
     const result = await this.loggerWrapper(query, this.options.logger, async () => {
       let stmt = this.db.prepare(processedQuery.query)
@@ -70,21 +63,19 @@ export class D1QB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
     return result
   }
 
-  private _getQueryType(sql: string): 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'RAW' {
-    const trimmed = sql.trim().toUpperCase()
-    if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) return 'SELECT'
-    if (trimmed.startsWith('INSERT')) return 'INSERT'
-    if (trimmed.startsWith('UPDATE')) return 'UPDATE'
-    if (trimmed.startsWith('DELETE')) return 'DELETE'
-    return 'RAW'
-  }
-
   async batchExecute(queryArray: Query[]) {
-    return await this.loggerWrapper(queryArray, this.options.logger, async () => {
-      const statements = queryArray.map((query) => {
-        let stmt = this.db.prepare(query.toStatement('sqlite'))
-        if (query.arguments) {
-          stmt = stmt.bind(...query.arguments)
+    const startTime = Date.now()
+
+    const processedQueries: RawQuery[] = []
+    for (const query of queryArray) {
+      processedQueries.push(await this._runBeforeQuery(query, 'sqlite'))
+    }
+
+    const results = await this.loggerWrapper(queryArray, this.options.logger, async () => {
+      const statements = processedQueries.map((query) => {
+        let stmt = this.db.prepare(query.query)
+        if (query.args) {
+          stmt = stmt.bind(...query.args)
         }
         return stmt
       })
@@ -133,6 +124,16 @@ export class D1QB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
         }
       )
     })
+
+    if (this.options.afterQuery) {
+      // Queries of a batch aren't timed individually, so each one gets the duration of the whole batch
+      const duration = Date.now() - startTime
+      for (let i = 0; i < results.length; i++) {
+        results[i] = await this.options.afterQuery(results[i], processedQueries[i]!, duration)
+      }
+    }
+
+    return results
   }
 
   /**

@@ -58,7 +58,7 @@ export class MyDurableObject extends DurableObject {
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.#qb = new DOQB<Schema>(this.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
   }
 
   async fetch(request: Request): Promise<Response> {

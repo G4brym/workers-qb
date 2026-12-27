@@ -130,16 +130,12 @@ describe('Simple operations', () => {
 })
 
 describe('Transactions', () => {
-  // Note: Durable Objects require using state.storage.transactionSync() instead of SQL BEGIN TRANSACTION.
-  // The DOQB.transaction() method uses SQL statements which don't work in DO environment.
-  // These tests verify the expected behavior would work if the underlying API supported it.
-
-  it.skip('transaction() wraps queries in BEGIN/COMMIT - skipped: DO requires storage.transactionSync()', async () => {
+  it('transaction() commits all the queries', async () => {
     const id = env.TEST_DO.idFromName('test-tx')
     const stub = env.TEST_DO.get(id)
 
     await runInDurableObject(stub, (instance, state) => {
-      const qb = new DOQB(state.storage.sql)
+      const qb = new DOQB(state.storage)
 
       qb.createTable({
         tableName: 'txTest',
@@ -165,12 +161,12 @@ describe('Transactions', () => {
     })
   })
 
-  it.skip('transaction() rolls back on error - skipped: DO requires storage.transactionSync()', async () => {
+  it('transaction() rolls back on error', async () => {
     const id = env.TEST_DO.idFromName('test-tx-rollback')
     const stub = env.TEST_DO.get(id)
 
     await runInDurableObject(stub, (instance, state) => {
-      const qb = new DOQB(state.storage.sql)
+      const qb = new DOQB(state.storage)
 
       qb.createTable({
         tableName: 'txRollback',
@@ -184,16 +180,20 @@ describe('Transactions', () => {
       // Insert initial data
       qb.insert({ tableName: 'txRollback', data: { id: 1, name: 'initial' } }).execute()
 
-      // Try a transaction that will fail
-      try {
+      expect(() =>
         qb.transaction((tx) => {
           tx.insert({ tableName: 'txRollback', data: { id: 2, name: 'should rollback' } }).execute()
           // This will fail due to duplicate primary key
           tx.insert({ tableName: 'txRollback', data: { id: 1, name: 'duplicate' } }).execute()
         })
-      } catch (e) {
-        // Expected to throw
-      }
+      ).toThrow('UNIQUE constraint failed')
+
+      // Async callbacks would run queries outside of the transaction
+      expect(() =>
+        qb.transaction(async (tx) => {
+          tx.insert({ tableName: 'txRollback', data: { id: 3, name: 'should rollback' } }).execute()
+        })
+      ).toThrow('must be synchronous')
 
       // Verify rollback - only the initial insert should exist
       const allRows = qb.select('txRollback').all()
@@ -204,12 +204,12 @@ describe('Transactions', () => {
     })
   })
 
-  it.skip('transaction() returns value from callback - skipped: DO requires storage.transactionSync()', async () => {
+  it('transaction() returns value from callback', async () => {
     const id = env.TEST_DO.idFromName('test-tx-return')
     const stub = env.TEST_DO.get(id)
 
     await runInDurableObject(stub, (instance, state) => {
-      const qb = new DOQB(state.storage.sql)
+      const qb = new DOQB(state.storage)
 
       qb.createTable({
         tableName: 'txReturn',
@@ -229,6 +229,15 @@ describe('Transactions', () => {
       expect(result).toBe('transaction completed')
 
       qb.dropTable({ tableName: 'txReturn' }).execute()
+    })
+  })
+
+  it('transaction() requires the Durable Object storage', async () => {
+    const stub = env.TEST_DO.get(env.TEST_DO.idFromName('test-tx-storage'))
+
+    await runInDurableObject(stub, (_instance, state) => {
+      const qb = new DOQB(state.storage.sql)
+      expect(() => qb.transaction(() => 1)).toThrow('new DOQB(ctx.storage)')
     })
   })
 })

@@ -146,7 +146,7 @@ export class MyDurableObject extends DurableObject {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-    this.#qb = new DOQB<Schema>(ctx.storage.sql)
+    this.#qb = new DOQB<Schema>(ctx.storage)
   }
 
   getEmployees() {

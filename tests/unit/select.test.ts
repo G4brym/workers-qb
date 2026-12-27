@@ -210,7 +210,7 @@ describe('Select Builder', () => {
     }
   })
 
-  it('count should remove group by', async () => {
+  it('count should count the groups when there is a group by', async () => {
     for (const result of [
       (await new QuerybuilderTest()
         .fetchAll({
@@ -220,7 +220,9 @@ describe('Select Builder', () => {
         })
         .count()) as unknown as TestQueryResult,
     ]) {
-      expect(result.results.query).toEqual('SELECT count(*) as total FROM testTable LIMIT 1')
+      expect(result.results.query).toEqual(
+        'SELECT count(*) as total FROM (SELECT * FROM testTable GROUP BY field) AS count_query LIMIT 1'
+      )
       expect(result.results.arguments).toEqual([])
       expect(result.results.fetchType).toEqual('ONE')
     }

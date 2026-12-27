@@ -14,7 +14,7 @@ import {
 } from './interfaces'
 import { TableSchema } from './schema'
 import { renderIdentifier } from './sql'
-import { Query, QueryWithExtra, Raw } from './tools'
+import { mapSql, Query, QueryWithExtra, Raw } from './tools'
 
 export interface PaginateOptions {
   page: number
@@ -132,99 +132,91 @@ export class SelectBuilder<
     )
   }
 
+  /**
+   * Validates the parameters of new conditions and replaces subqueries with tokens.
+   * Numbered placeholders (?1) are shared by all the conditions of a clause, so each one takes a parameter only the
+   * first time it's used.
+   */
+  private _parseConditions(
+    clause: 'WHERE' | 'HAVING',
+    existingConditions: string[],
+    conditions: string | Array<string>,
+    params?: Primitive | Primitive[]
+  ) {
+    const inputConditions = Array.isArray(conditions) ? conditions : [conditions]
+    const inputParams = params === undefined ? [] : Array.isArray(params) ? params : [params]
+
+    // Copied, as this builder can be the base of several queries
+    const subQueryPlaceholders = { ...this._options.subQueryPlaceholders }
+    let subQueryTokenNextId = this._options.subQueryTokenNextId ?? 0
+
+    const seenNumbers = new Set<string>()
+    for (const condition of existingConditions) {
+      mapSql(condition, (code) => {
+        for (const match of code.matchAll(/\?(\d+)/g)) seenNumbers.add(match[1]!)
+        return code
+      })
+    }
+
+    const parsedParams: Primitive[] = []
+    let expectedParams = 0
+
+    const parsedConditions = inputConditions.map((condition) =>
+      mapSql(condition, (code) =>
+        code.replace(/\?(\d+)?/g, (placeholder, number: string | undefined) => {
+          if (number !== undefined) {
+            if (seenNumbers.has(number)) return placeholder
+            seenNumbers.add(number)
+          }
+
+          const param = inputParams[expectedParams++]
+          if (typeof param === 'object' && param !== null && ('tableName' in param || 'getOptions' in param)) {
+            if (number !== undefined) {
+              throw new InvalidConfigurationError(
+                `Subqueries can't be passed to the numbered placeholder ${placeholder}`,
+                'Use ? instead.'
+              )
+            }
+            const token = `__SUBQUERY_TOKEN_${subQueryTokenNextId++}__`
+            subQueryPlaceholders[token] = param instanceof SelectBuilder ? param.getOptions() : (param as SelectAll)
+            return token
+          }
+
+          if (param !== undefined) {
+            parsedParams.push(param)
+          }
+          return placeholder
+        })
+      )
+    )
+
+    if (expectedParams !== inputParams.length) {
+      throw new ParameterMismatchError({
+        clause,
+        query: inputConditions.join(' AND '),
+        expectedParams,
+        receivedParams: inputParams.length,
+      })
+    }
+
+    return { conditions: parsedConditions, params: parsedParams, subQueryPlaceholders, subQueryTokenNextId }
+  }
+
   where(
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    // Ensure _options has the necessary fields for subquery handling
-    const subQueryPlaceholders = this._options.subQueryPlaceholders ?? {}
-    let subQueryTokenNextId = this._options.subQueryTokenNextId ?? 0
-
-    const existingConditions =
-      this._options.where && typeof this._options.where === 'object' && 'conditions' in this._options.where
-        ? (this._options.where.conditions as string[])
-        : []
-    const existingParams =
-      this._options.where &&
-      typeof this._options.where === 'object' &&
-      'params' in this._options.where &&
-      this._options.where.params
-        ? (this._options.where.params as Primitive[])
-        : []
-
-    const currentInputConditions = Array.isArray(conditions) ? conditions : [conditions]
-    const currentInputParams = params === undefined ? [] : Array.isArray(params) ? params : [params]
-
-    const processedNewConditions: string[] = []
-    const collectedPrimitiveParams: Primitive[] = []
-    let paramIndex = 0
-
-    for (const conditionStr of currentInputConditions) {
-      if (!conditionStr.includes('?')) {
-        processedNewConditions.push(conditionStr)
-        continue
-      }
-
-      const conditionParts = conditionStr.split('?')
-      let builtCondition = conditionParts[0] ?? ''
-
-      for (let j = 0; j < conditionParts.length - 1; j++) {
-        if (paramIndex >= currentInputParams.length) {
-          const totalPlaceholders = currentInputConditions.join(' AND ').split('?').length - 1
-          throw new ParameterMismatchError({
-            clause: 'WHERE',
-            query: currentInputConditions.join(' AND '),
-            expectedParams: totalPlaceholders,
-            receivedParams: currentInputParams.length,
-          })
-        }
-        const currentParam = currentInputParams[paramIndex++]
-
-        const isSubQuery =
-          (typeof currentParam === 'object' &&
-            currentParam !== null &&
-            ('tableName' in currentParam || 'getOptions' in currentParam) &&
-            !currentParam.hasOwnProperty('_raw')) ||
-          currentParam instanceof SelectBuilder
-
-        if (isSubQuery) {
-          const token = `__SUBQUERY_TOKEN_${subQueryTokenNextId++}__`
-          subQueryPlaceholders[token] =
-            currentParam instanceof SelectBuilder
-              ? currentParam.getOptions()
-              : 'getOptions' in currentParam && typeof currentParam.getOptions === 'function'
-                ? (currentParam.getOptions() as SelectAll)
-                : (currentParam as SelectAll)
-          builtCondition += token
-        } else {
-          builtCondition += '?'
-          if (currentParam !== undefined) {
-            collectedPrimitiveParams.push(currentParam)
-          }
-        }
-        builtCondition += conditionParts[j + 1] ?? ''
-      }
-      processedNewConditions.push(builtCondition)
-    }
-
-    if (paramIndex < currentInputParams.length) {
-      const totalPlaceholders = currentInputConditions.join(' AND ').split('?').length - 1
-      throw new ParameterMismatchError({
-        clause: 'WHERE',
-        query: currentInputConditions.join(' AND '),
-        expectedParams: totalPlaceholders,
-        receivedParams: currentInputParams.length,
-      })
-    }
+    const existing = this._options.where as { conditions: string[]; params: Primitive[] } | undefined
+    const parsed = this._parseConditions('WHERE', existing?.conditions ?? [], conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
         ...this._options,
-        subQueryPlaceholders,
-        subQueryTokenNextId,
+        subQueryPlaceholders: parsed.subQueryPlaceholders,
+        subQueryTokenNextId: parsed.subQueryTokenNextId,
         where: {
-          conditions: existingConditions.concat(processedNewConditions),
-          params: existingParams.concat(collectedPrimitiveParams),
+          conditions: [...(existing?.conditions ?? []), ...parsed.conditions],
+          params: [...(existing?.params ?? []), ...parsed.params],
         },
       },
       this._fetchAll,
@@ -258,59 +250,24 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existingConditions =
-      this._options.where && typeof this._options.where === 'object' && 'conditions' in this._options.where
-        ? (this._options.where.conditions as string[])
-        : []
-    const existingParams =
-      this._options.where &&
-      typeof this._options.where === 'object' &&
-      'params' in this._options.where &&
-      this._options.where.params
-        ? ((Array.isArray(this._options.where.params)
-            ? this._options.where.params
-            : [this._options.where.params]) as Primitive[])
-        : []
+    const existing = this._options.where as { conditions: string[]; params: Primitive[] } | undefined
 
     // If no existing conditions, treat as a regular where
-    if (existingConditions.length === 0) {
+    if (!existing?.conditions.length) {
       return this.where(conditions, params)
     }
 
-    // Process the new conditions using where() on a builder with cleared conditions
-    // but with preserved subquery context (subQueryPlaceholders, subQueryTokenNextId)
-    const clearedBuilder = new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
-      {
-        ...this._options,
-        where: undefined,
-      },
-      this._fetchAll,
-      this._fetchOne
-    )
-    const processedBuilder = clearedBuilder.where(conditions, params)
-    const processedWhere = processedBuilder._options.where
-    const newConditions =
-      processedWhere && typeof processedWhere === 'object' && 'conditions' in processedWhere
-        ? (processedWhere.conditions as string[])
-        : []
-    const newParams =
-      processedWhere && typeof processedWhere === 'object' && 'params' in processedWhere && processedWhere.params
-        ? ((Array.isArray(processedWhere.params) ? processedWhere.params : [processedWhere.params]) as Primitive[])
-        : []
-
-    // Build combined OR condition string
-    const existingCombined =
-      existingConditions.length === 1 ? existingConditions[0] : `(${existingConditions.join(') AND (')})`
-    const newCombined = newConditions.length === 1 ? newConditions[0] : `(${newConditions.join(') AND (')})`
-    const orCondition = `(${existingCombined}) OR (${newCombined})`
+    const parsed = this._parseConditions('WHERE', existing.conditions, conditions, params)
+    const group = (items: string[]) => (items.length === 1 ? items[0] : `(${items.join(') AND (')})`)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
-        // Spread processedBuilder._options to pick up any new subQueryPlaceholders/TokenNextId
-        ...processedBuilder._options,
+        ...this._options,
+        subQueryPlaceholders: parsed.subQueryPlaceholders,
+        subQueryTokenNextId: parsed.subQueryTokenNextId,
         where: {
-          conditions: [orCondition],
-          params: [...existingParams, ...newParams],
+          conditions: [`(${group(existing.conditions)}) OR (${group(parsed.conditions)})`],
+          params: [...existing.params, ...parsed.params],
         },
       },
       this._fetchAll,
@@ -318,51 +275,24 @@ export class SelectBuilder<
     )
   }
 
+  /**
+   * Add a WHERE column IN (values) condition. An empty list of values matches no rows.
+   *
+   * @param fields - Column name(s) to check
+   * @param values - Allowed values
+   *
+   * @example
+   * qb.select('users').whereIn('role_id', [1, 2]).execute()
+   * // SELECT * FROM users WHERE (role_id) IN (VALUES (?), (?))
+   */
   whereIn<T extends string | Array<string>, P extends T extends Array<string> ? Primitive[][] : Primitive[]>(
     fields: T,
     values: P
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    let whereInCondition: string
-    let whereInParams: Primitive[]
+    // Nothing is in an empty list
+    if (values.length === 0) return this.where('1 = 0')
 
-    const seperateWithComma = (prev: string, next: string) => prev + ', ' + next
-
-    // if we have no values, we no-op
-    if (values.length === 0) {
-      return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
-        {
-          ...this._options,
-        },
-        this._fetchAll,
-        this._fetchOne
-      )
-    }
-
-    if (!Array.isArray(fields)) {
-      // at this point, we know that it's a string
-      whereInCondition = `(${renderIdentifier(fields, 'WHERE IN column')}) IN (VALUES `
-
-      whereInCondition += values.map(() => '(?)').reduce(seperateWithComma)
-      whereInCondition += ')'
-      // if it's not an array, we can assume that values is whereInParams[]
-      whereInParams = values as Primitive[]
-    } else {
-      // NOTE(lduarte): we assume that this is const throughout the values list, if it's not, oh well garbage in, garbage out
-      const fieldLength = fields.length
-
-      whereInCondition = `(${fields
-        .map((field) => renderIdentifier(field, 'WHERE IN column'))
-        .reduce(seperateWithComma)}) IN (VALUES `
-
-      const valuesString = `(${[...new Array(fieldLength).keys()].map(() => '?').reduce(seperateWithComma)})`
-
-      whereInCondition += [...new Array(values.length).keys()].map(() => valuesString).reduce(seperateWithComma)
-      whereInCondition += ')'
-      // finally, flatten the list since the whereInParams are in a single list
-      whereInParams = values.flat()
-    }
-
-    return this.where(whereInCondition, whereInParams)
+    return this._whereInList('IN', fields, values)
   }
 
   /**
@@ -586,7 +516,7 @@ export class SelectBuilder<
   }
 
   /**
-   * Add a WHERE column NOT IN (values) condition.
+   * Add a WHERE column NOT IN (values) condition. An empty list of values excludes no rows.
    *
    * @param fields - Column name(s) to check
    * @param values - Values to exclude
@@ -599,36 +529,19 @@ export class SelectBuilder<
     fields: T,
     values: P
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    let whereNotInCondition: string
-    let whereNotInParams: Primitive[]
+    // Everything is outside of an empty list
+    if (values.length === 0) return this
 
-    const separateWithComma = (prev: string, next: string) => prev + ', ' + next
+    return this._whereInList('NOT IN', fields, values)
+  }
 
-    if (values.length === 0) {
-      return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
-        { ...this._options },
-        this._fetchAll,
-        this._fetchOne
-      )
-    }
+  private _whereInList(operator: 'IN' | 'NOT IN', fields: string | string[], values: Primitive[] | Primitive[][]) {
+    const columns = Array.isArray(fields) ? fields : [fields]
+    const columnsSql = columns.map((column) => renderIdentifier(column, `WHERE ${operator} column`)).join(', ')
+    const rowSql = `(${columns.map(() => '?').join(', ')})`
+    const params = Array.isArray(fields) ? (values.flat() as Primitive[]) : (values as Primitive[])
 
-    if (!Array.isArray(fields)) {
-      whereNotInCondition = `(${renderIdentifier(fields, 'WHERE NOT IN column')}) NOT IN (VALUES `
-      whereNotInCondition += values.map(() => '(?)').reduce(separateWithComma)
-      whereNotInCondition += ')'
-      whereNotInParams = values as Primitive[]
-    } else {
-      const fieldLength = fields.length
-      whereNotInCondition = `(${fields
-        .map((field) => renderIdentifier(field, 'WHERE NOT IN column'))
-        .reduce(separateWithComma)}) NOT IN (VALUES `
-      const valuesString = `(${[...new Array(fieldLength).keys()].map(() => '?').reduce(separateWithComma)})`
-      whereNotInCondition += [...new Array(values.length).keys()].map(() => valuesString).reduce(separateWithComma)
-      whereNotInCondition += ')'
-      whereNotInParams = values.flat()
-    }
-
-    return this.where(whereNotInCondition, whereNotInParams)
+    return this.where(`(${columnsSql}) ${operator} (VALUES ${values.map(() => rowSql).join(', ')})`, params)
   }
 
   join(join: SelectAll['join']): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
@@ -865,93 +778,17 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const subQueryPlaceholders = this._options.subQueryPlaceholders ?? {}
-    let subQueryTokenNextId = this._options.subQueryTokenNextId ?? 0
-
-    const existingConditions =
-      this._options.having && typeof this._options.having === 'object' && 'conditions' in this._options.having
-        ? (this._options.having.conditions as string[])
-        : []
-    const existingParams =
-      this._options.having &&
-      typeof this._options.having === 'object' &&
-      'params' in this._options.having &&
-      this._options.having.params
-        ? (this._options.having.params as Primitive[])
-        : []
-
-    const currentInputConditions = Array.isArray(conditions) ? conditions : [conditions]
-    const currentInputParams = params === undefined ? [] : Array.isArray(params) ? params : [params]
-
-    const processedNewConditions: string[] = []
-    const collectedPrimitiveParams: Primitive[] = []
-    let paramIndex = 0
-
-    for (const conditionStr of currentInputConditions) {
-      if (!conditionStr.includes('?')) {
-        processedNewConditions.push(conditionStr)
-        continue
-      }
-
-      const conditionParts = conditionStr.split('?')
-      let builtCondition = conditionParts[0] ?? ''
-
-      for (let j = 0; j < conditionParts.length - 1; j++) {
-        if (paramIndex >= currentInputParams.length) {
-          const totalPlaceholders = currentInputConditions.join(' AND ').split('?').length - 1
-          throw new ParameterMismatchError({
-            clause: 'HAVING',
-            query: currentInputConditions.join(' AND '),
-            expectedParams: totalPlaceholders,
-            receivedParams: currentInputParams.length,
-          })
-        }
-        const currentParam = currentInputParams[paramIndex++]
-        const isSubQuery =
-          (typeof currentParam === 'object' &&
-            currentParam !== null &&
-            ('tableName' in currentParam || 'getOptions' in currentParam) &&
-            !currentParam.hasOwnProperty('_raw')) ||
-          currentParam instanceof SelectBuilder
-
-        if (isSubQuery) {
-          const token = `__SUBQUERY_TOKEN_${subQueryTokenNextId++}__`
-          subQueryPlaceholders[token] =
-            currentParam instanceof SelectBuilder
-              ? currentParam.getOptions()
-              : 'getOptions' in currentParam && typeof currentParam.getOptions === 'function'
-                ? (currentParam.getOptions() as SelectAll)
-                : (currentParam as SelectAll)
-          builtCondition += token
-        } else {
-          builtCondition += '?'
-          if (currentParam !== undefined) {
-            collectedPrimitiveParams.push(currentParam)
-          }
-        }
-        builtCondition += conditionParts[j + 1] ?? ''
-      }
-      processedNewConditions.push(builtCondition)
-    }
-
-    if (paramIndex < currentInputParams.length) {
-      const totalPlaceholders = currentInputConditions.join(' AND ').split('?').length - 1
-      throw new ParameterMismatchError({
-        clause: 'HAVING',
-        query: currentInputConditions.join(' AND '),
-        expectedParams: totalPlaceholders,
-        receivedParams: currentInputParams.length,
-      })
-    }
+    const existing = this._options.having as { conditions: string[]; params: Primitive[] } | undefined
+    const parsed = this._parseConditions('HAVING', existing?.conditions ?? [], conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
         ...this._options,
-        subQueryPlaceholders,
-        subQueryTokenNextId,
+        subQueryPlaceholders: parsed.subQueryPlaceholders,
+        subQueryTokenNextId: parsed.subQueryTokenNextId,
         having: {
-          conditions: existingConditions.concat(processedNewConditions),
-          params: existingParams.concat(collectedPrimitiveParams),
+          conditions: [...(existing?.conditions ?? []), ...parsed.conditions],
+          params: [...(existing?.params ?? []), ...parsed.params],
         },
       },
       this._fetchAll,

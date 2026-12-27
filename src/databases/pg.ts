@@ -72,19 +72,20 @@ export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
   }
 
   async execute(query: Query) {
-    return await this.loggerWrapper(query, this.options.logger, async () => {
-      const queryString = query.toStatement('postgres')
+    const startTime = Date.now()
+    const processedQuery = await this._runBeforeQuery(query, 'postgres')
 
+    const result = await this.loggerWrapper(query, this.options.logger, async () => {
       let result
 
-      if (query.arguments) {
+      if (processedQuery.args) {
         result = await this.db.query({
-          values: query.arguments,
-          text: queryString,
+          values: processedQuery.args,
+          text: processedQuery.query,
         })
       } else {
         result = await this.db.query({
-          text: queryString,
+          text: processedQuery.query,
         })
       }
 
@@ -103,5 +104,11 @@ export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
         rowCount: result.rowCount,
       }
     })
+
+    if (this.options.afterQuery) {
+      return await this.options.afterQuery(result, processedQuery, Date.now() - startTime)
+    }
+
+    return result
   }
 }
