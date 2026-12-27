@@ -12,6 +12,7 @@ interface D1Database {
 }
 
 export class D1QB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, D1Result, true> {
+  protected dialect = 'sqlite' as const
   public db: any
   constructor(db: D1Database, options?: QueryBuilderOptions) {
     super(options)

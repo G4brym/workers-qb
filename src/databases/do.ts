@@ -20,6 +20,7 @@ interface DurableObjectStorage {
 }
 
 export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, DOResult, false> {
+  protected dialect = 'sqlite' as const
   public db: SqlStorage
   private storage?: DurableObjectStorage
   loggerWrapper = syncLoggerWrapper
@@ -99,6 +100,7 @@ export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
   /**
    * Execute multiple queries atomically as a transaction.
    * All changes are rolled back if the callback throws.
+   * Never pass an async callback: it throws, but the queries after its first `await` still run and are saved.
    * Requires the query builder to be created with `ctx.storage` instead of `ctx.storage.sql`.
    *
    * @param callback - A synchronous function that receives the query builder and executes queries
@@ -124,7 +126,8 @@ export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
     return this.storage.transactionSync(() => {
       const result = callback(this)
       if (result instanceof Promise) {
-        // Throwing rolls back; otherwise, queries executed after the first await would be outside of the transaction
+        // Throwing rolls back the queries that already ran. The ones after the first await can't be stopped, and run
+        // outside of the transaction.
         result.catch(() => {})
         throw new InvalidConfigurationError(
           'The transaction() callback must be synchronous',

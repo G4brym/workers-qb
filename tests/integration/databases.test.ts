@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test'
 import { Client } from 'pg'
 import { describe, expect, it } from 'vitest'
-import { D1QB, DOQB, PGQB, QueryBuilderOptions, Raw } from '../../src'
+import { D1QB, DOQB, FetchTypes, PGQB, QueryBuilderOptions, Raw } from '../../src'
 
 // Awaiting the synchronous results of DOQB is harmless, so the same tests can run against every database
 type AnyQB = D1QB
@@ -191,6 +191,59 @@ for (const { name, enabled, run } of databases) {
         }))
     })
 
+    describe('long lists', () => {
+      it('accepts as many values as parameters', () =>
+        run(async (qb) => {
+          await seed(qb)
+          const items = qb.select('items').orderBy('n')
+          const many = Array.from({ length: 100 }, (_, index) => index + 2)
+          expect(numbers(await items.whereIn('n', many).all())).toEqual([2, 3])
+          expect(numbers(await items.whereNotIn('n', many).all())).toEqual([1])
+          const rows = many.map((n) => [n])
+          expect(numbers(await items.whereIn(['n'], rows).all())).toEqual([2, 3])
+          expect(numbers(await items.whereNotIn(['n'], rows).all())).toEqual([1])
+
+          const rawRows = Array.from({ length: 150 }, (_, index) => [new Raw(`'a'`), new Raw(`${index + 2}`)])
+          expect(numbers(await items.whereIn(['name', 'n'], rawRows).all())).toEqual([2])
+          expect(numbers(await items.whereNotIn(['name', 'n'], rawRows).all())).toEqual([1, 3])
+        }))
+    })
+
+    describe('numbered parameters', () => {
+      it('binds each number to the value it received', () =>
+        run(async (qb) => {
+          await seed(qb)
+          const items = qb.select('items').orderBy('n')
+          expect(numbers(await items.where('n > ?', 1).where('n = ?1', 3).where('n < ?', 9).all())).toEqual([3])
+          expect(numbers(await items.whereIn('n', [2, 3]).where('n = ?1', 3).where('n < ?', 9).all())).toEqual([3])
+          expect(numbers(await items.where('n = ?2', 3).where('n > ?1', 1).all())).toEqual([3])
+          expect(numbers(await items.where('n = ?2 AND n > ?1', [1, 3]).all())).toEqual([3])
+          expect(numbers(await items.where('n = ?5', 2).all())).toEqual([2])
+
+          const subquery = qb.select('items').fields('n').where('n > ?', 1)
+          expect(numbers(await items.where('n IN ?', subquery).where('n = ?1', 3).all())).toEqual([3])
+          expect(numbers(await items.where('n = ?1', 3).where('n IN ?', subquery).where('n = ?1').all())).toEqual([3])
+          const query = items.where('n > ?', 1).where('n = ?1', 3)
+          expect((await query.count()).results?.total).toBe(1)
+          expect(
+            numbers(
+              await qb
+                .fetchAll({ tableName: 'items', where: { conditions: 'n = ?2 AND n > ?1', params: [new Raw('1'), 3] } })
+                .execute()
+            )
+          ).toEqual([3])
+
+          await qb
+            .update({
+              tableName: 'items',
+              data: { name: 'z' },
+              where: { conditions: 'n > ? AND n = ?1 AND n < ?', params: [1, 3, 9] },
+            })
+            .execute()
+          expect(numbers(await qb.select('items').where('name = ?', 'z').all())).toEqual([3])
+        }))
+    })
+
     describe('count', () => {
       it('counts the rows that the query returns', () =>
         run(async (qb) => {
@@ -207,6 +260,14 @@ for (const { name, enabled, run } of databases) {
           expect(await total(names.where('n > ?', 1).union(names.where('n = ?', 1)))).toBe(2)
           const cte = qb.select('big').with('big', qb.select('items').where('n > ?', 1))
           expect(await total(cte.fields('name').distinct())).toBe(2)
+        }))
+
+      it('counts the single row of an aggregate', () =>
+        run(async (qb) => {
+          await seed(qb)
+          expect((await qb.select('items').fields('count(*) AS total_items').count()).results?.total).toBe(1)
+          expect((await qb.select('items').fields(['max(n)', 'min(n)']).count()).results?.total).toBe(1)
+          expect((await qb.select('items').fields(['upper(name)', 'n']).count()).results?.total).toBe(3)
         }))
 
       it('paginates grouped queries', () =>
@@ -334,4 +395,71 @@ describe('DOQB lazy queries', () => {
       expect([...rows]).toEqual([{ n: 2 }])
     })
   })
+})
+
+describe('SQLite syntax', () => {
+  it('explains queries with numbered parameters in several clauses', async () => {
+    const qb = new D1QB(env.DB)
+    await seed(qb)
+    const query = qb.select('items').fields('name').where('n > ?', 0).groupBy('name').having('count(*) > ?1', 1)
+    expect((await query.explain()).results?.length).toBeGreaterThan(0)
+    expect((await query.all()).results).toEqual([{ name: 'a' }])
+  })
+
+  it('accepts apostrophes in bracketed identifiers', async () => {
+    const qb = new D1QB(env.DB)
+    await env.DB.exec("CREATE TABLE quotes ([it's  here] INTEGER)")
+    await env.DB.exec('INSERT INTO quotes VALUES (1), (2)')
+    const query = qb.select('quotes').where("[it's  here] = ? AND 'x' = 'x'", 2)
+    expect((await query.all()).results).toEqual([{ "it's  here": 2 }])
+  })
+})
+
+describe.skipIf(env.PG_URL === '')('PostgreSQL syntax', () => {
+  const pg = databases[2]!
+
+  it('accepts nested comments', () =>
+    pg.run(async (qb) => {
+      await seed(qb)
+      const query = qb.raw({
+        query: `/* a /* b */ don't ? */ SELECT n FROM items WHERE n = ? AND 'x' = 'x'`,
+        args: [2],
+        fetchType: FetchTypes.ALL,
+      })
+      expect(numbers(await query.execute())).toEqual([2])
+    }))
+
+  it('filters by thousands of rows', () =>
+    pg.run(async (qb) => {
+      await seed(qb)
+      const rows = Array.from({ length: 30_000 }, (_, index) => ['a', index + 2])
+      const items = qb.select('items').orderBy('n')
+      const start = Date.now()
+      expect(numbers(await items.whereIn(['name', 'n'], rows).all())).toEqual([2])
+      expect(numbers(await items.whereNotIn(['name', 'n'], rows).all())).toEqual([1, 3])
+      expect(numbers(await items.whereIn(['items.name', 'items.n'], rows).where('n > ?', 0).all())).toEqual([2])
+
+      // The columns can belong to a joined table
+      await qb.createTable({ tableName: 'prices', schema: 'item INTEGER, price INTEGER' }).execute()
+      await qb.insert({ tableName: 'prices', data: [{ item: 2, price: 5 }] }).execute()
+      const joined = qb.select('items').join({ table: 'prices', on: 'items.n = prices.item' })
+      const prices = [...Array.from({ length: 600 }, (_, index) => [index, -1]), [2, 5]]
+      expect(numbers(await joined.whereIn(['n', 'price'], prices).all())).toEqual([2])
+      expect(Date.now() - start).toBeLessThan(4000)
+    }))
+
+  it('rolls back failed migrations even if a hook rejects every query', () =>
+    pg.run(async (qb) => {
+      await seed(qb)
+      qb.beforeQuery((query) => {
+        if (/DROP|ROLLBACK/.test(query.query)) throw new Error('not allowed')
+        return undefined as any
+      })
+      const migrations = [{ name: '1', sql: 'DROP TABLE items' }]
+      await expect(qb.migrations({ migrations }).apply()).rejects.toThrow('not allowed')
+
+      const { rows } = await (qb as unknown as PGQB).db.query('SELECT now() = statement_timestamp() AS idle')
+      expect(rows).toEqual([{ idle: true }])
+      expect((await qb.select('items').count()).results?.total).toBe(3)
+    }))
 })

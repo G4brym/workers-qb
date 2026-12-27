@@ -59,6 +59,36 @@ describe('conditions', () => {
   })
 })
 
+describe('builders from another copy of the package', () => {
+  it('can be used as subqueries', () => {
+    const builder = qb.select('u').fields('id').where('a = ?', 1)
+    const foreign = { getOptions: () => builder.getOptions() } as unknown as SelectBuilder<any, any, any>
+    expect(qb.select('t').where('id IN ?', foreign).toSQL()).toEqual({
+      sql: 'SELECT * FROM t WHERE id IN (SELECT id FROM u WHERE a = ?)',
+      params: [1],
+    })
+  })
+})
+
+describe('query types in hooks', () => {
+  class TypeTest extends QuerybuilderTest {
+    typeOf = (sql: string) => this._getQueryType(sql)
+  }
+
+  it.each([
+    ['select 1', 'SELECT'],
+    ['-- comment\n DELETE FROM t', 'DELETE'],
+    ['/* SELECT */ UPDATE t SET a = 1', 'UPDATE'],
+    ['WITH x AS (SELECT 1) DELETE FROM t', 'DELETE'],
+    ['WITH RECURSIVE "delete" (a) AS (SELECT (1)), y AS (SELECT 2) SELECT * FROM x', 'SELECT'],
+    [`WITH x AS (SELECT ')') INSERT INTO t SELECT * FROM x`, 'INSERT'],
+    ['CREATE TABLE t AS SELECT 1', 'RAW'],
+    ['PRAGMA table_info(t)', 'RAW'],
+  ])('%s is %s', (sql, type) => {
+    expect(new TypeTest().typeOf(sql)).toBe(type)
+  })
+})
+
 describe('insert', () => {
   it('rejects rows with different columns', () => {
     const insert = (data: any[]) => () => qb.insert({ tableName: 't', data })

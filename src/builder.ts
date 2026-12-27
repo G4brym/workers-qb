@@ -46,6 +46,7 @@ import {
 } from './interfaces'
 import { asyncLoggerWrapper, defaultLogger } from './logger'
 import { SelectBuilder } from './modularBuilder'
+import { bindParameters, readPlaceholders } from './parameters'
 import { ColumnName, TableName, TableSchema } from './schema'
 import {
   renderConflictType,
@@ -57,16 +58,7 @@ import {
   renderOrderDirection,
   renderSetOperationType,
 } from './sql'
-import {
-  countPlaceholders,
-  mapSql,
-  Query,
-  QueryWithExtra,
-  Raw,
-  renderParameter,
-  renderRaw,
-  renderRawSql,
-} from './tools'
+import { mapSql, Query, QueryWithExtra, Raw, renderParameter, renderRaw, renderRawSql, SqlDialect } from './tools'
 
 type ConditionContext = {
   subQueryPlaceholders?: Record<string, SelectAll>
@@ -83,6 +75,8 @@ export class QueryBuilder<
 > {
   protected options: QueryBuilderOptions<IsAsync>
   loggerWrapper = asyncLoggerWrapper
+  /** Used to parse SQL. Adapters of other databases can leave it undefined */
+  protected dialect?: SqlDialect
 
   constructor(options?: QueryBuilderOptions<IsAsync>) {
     this.options = options || {}
@@ -139,15 +133,35 @@ export class QueryBuilder<
   }
 
   protected _getQueryType(sql: string): 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'RAW' {
-    const trimmed = sql.trim().toUpperCase()
-    if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) return 'SELECT'
-    if (trimmed.startsWith('INSERT')) return 'INSERT'
-    if (trimmed.startsWith('UPDATE')) return 'UPDATE'
-    if (trimmed.startsWith('DELETE')) return 'DELETE'
+    let code = ''
+    mapSql(
+      sql,
+      this.dialect,
+      (part) => {
+        code += part
+        return part
+      },
+      (opaque) => {
+        code += ' '
+        return opaque
+      }
+    )
+
+    // The statement of a WITH query comes after its CTEs, which are inside parentheses
+    let depth = 0
+    for (const [token] of code.matchAll(/[()]|[\p{L}_][\p{L}\p{N}\p{M}_$]*/gu)) {
+      if (token === '(') depth += 1
+      else if (token === ')') depth -= 1
+      else if (depth === 0) {
+        const keyword = token.toUpperCase()
+        if (keyword === 'SELECT' || keyword === 'INSERT' || keyword === 'UPDATE' || keyword === 'DELETE') return keyword
+        if (!/^\s*WITH\b/i.test(code)) return 'RAW'
+      }
+    }
     return 'RAW'
   }
 
-  protected async _runBeforeQuery(query: Query<any, any>, dialect: 'postgres' | 'sqlite'): Promise<RawQuery> {
+  protected async _runBeforeQuery(query: Query<any, any>, dialect: SqlDialect): Promise<RawQuery> {
     const rawQuery: RawQuery = { ...query.toObject(), query: query.toStatement(dialect) }
     const hookResult = await this.options.beforeQuery?.(rawQuery, this._getQueryType(query.query))
     return (hookResult as RawQuery | void) || rawQuery
@@ -175,7 +189,10 @@ export class QueryBuilder<
         return this.execute(q)
       },
       `CREATE TABLE ${params.ifNotExists ? 'IF NOT EXISTS' : ''} ${renderIdentifier(params.tableName, 'table name')}
-      ( ${params.schema})`
+      ( ${params.schema})`,
+      undefined,
+      undefined,
+      this.dialect
     )
   }
 
@@ -187,7 +204,10 @@ export class QueryBuilder<
       (q) => {
         return this.execute(q)
       },
-      `DROP TABLE ${params.ifExists ? 'IF EXISTS' : ''} ${renderIdentifier(params.tableName, 'table name')}`
+      `DROP TABLE ${params.ifExists ? 'IF EXISTS' : ''} ${renderIdentifier(params.tableName, 'table name')}`,
+      undefined,
+      undefined,
+      this.dialect
     )
   }
 
@@ -203,6 +223,7 @@ export class QueryBuilder<
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
         tableName: tableName,
+        ...(this.dialect && { dialect: this.dialect }),
       },
       (params: SelectAll) => {
         return this.fetchAll<GenericResult>(params)
@@ -240,7 +261,8 @@ export class QueryBuilder<
       mainSql,
       countSql,
       queryArgs, // Use the populated queryArgs from the main _select call
-      FetchTypes.ONE
+      FetchTypes.ONE,
+      this.dialect
     )
   }
 
@@ -296,7 +318,8 @@ export class QueryBuilder<
       mainSql,
       countSql,
       queryArgs, // Use the populated queryArgs from the main _select call
-      FetchTypes.ALL
+      FetchTypes.ALL,
+      this.dialect
     )
   }
 
@@ -314,7 +337,8 @@ export class QueryBuilder<
       },
       params.query,
       params.args,
-      params.fetchType
+      params.fetchType,
+      this.dialect
     )
   }
 
@@ -356,7 +380,8 @@ export class QueryBuilder<
       },
       this._insert(params),
       args,
-      fetchType
+      fetchType,
+      this.dialect
     )
   }
 
@@ -379,7 +404,8 @@ export class QueryBuilder<
       },
       this._update(params),
       args,
-      FetchTypes.ALL
+      FetchTypes.ALL,
+      this.dialect
     )
   }
 
@@ -401,7 +427,8 @@ export class QueryBuilder<
       },
       this._delete(params),
       args.length > 0 ? args : undefined,
-      FetchTypes.ALL
+      FetchTypes.ALL,
+      this.dialect
     )
   }
 
@@ -414,10 +441,9 @@ export class QueryBuilder<
   }
 
   protected _parse_where_arguments(value?: Where): Array<any> {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || value.params == null) return []
-
-    const params = Array.isArray(value.params) ? value.params : [value.params]
-    return params.filter((param) => !(param instanceof Raw))
+    const context: ConditionContext = { queryArgs: [] }
+    this._where(value, context)
+    return context.queryArgs
   }
 
   protected _onConflict(resolution?: ConflictTypes | `${ConflictTypes}` | ConflictUpsert): string {
@@ -611,9 +637,17 @@ export class QueryBuilder<
   protected _countSql(params: SelectAll): string {
     const countParams: SelectAll = { ...params, orderBy: undefined, limit: undefined, offset: undefined }
 
+    const countRows = () => `SELECT count(*) as total FROM (${this._select(countParams, [])}) AS count_query LIMIT 1`
+
     // These clauses change how many rows are returned, so the rows of the full query have to be counted
     if (params.groupBy || params.having || params.distinct || params.setOperations?.length) {
-      return `SELECT count(*) as total FROM (${this._select(countParams, [])}) AS count_query LIMIT 1`
+      return countRows()
+    }
+
+    // Expressions can be aggregates, which return a single row
+    const fields = Array.isArray(params.fields) ? params.fields : [params.fields ?? '*']
+    if (fields.some((field) => field instanceof Raw || field.includes('('))) {
+      return countRows()
     }
 
     return this._select({ ...countParams, fields: 'count(*) as total', limit: 1 }, [])
@@ -671,114 +705,81 @@ export class QueryBuilder<
 
     if (conditionStrings.length === 0) return ''
 
-    let primitiveParamIndex = 0
-    const processedConditions: string[] = []
-
-    // Track which numbered params have been seen (for reuse like ?1 appearing multiple times)
-    const seenNumberedParams: Record<string, boolean> = {}
-    const numberedParamSql: Record<string, string> = {}
-    const hasRawParams = primitiveParams.some((param) => param instanceof Raw)
-    const parameterOffset = currentContext.queryArgs.length
-    let numberedParamIndex = 0
-
-    for (const conditionStr of conditionStrings) {
-      let builtCondition = ''
-
-      const renderPart = (part: string) => {
-        if (part === '?') {
-          // Unnumbered param - consume sequentially
-          if (primitiveParamIndex >= primitiveParams.length) {
-            // Count total placeholders for better error message
-            const totalPlaceholders = countPlaceholders(conditionStrings.join(' AND '))
-            throw new ParameterMismatchError({
-              clause,
-              query: conditionStrings.join(' AND '),
-              expectedParams: totalPlaceholders,
-              receivedParams: primitiveParams.length,
-            })
-          }
-          const param = primitiveParams[primitiveParamIndex++]
-          if (param instanceof Raw) {
-            builtCondition += renderRaw(param)
-          } else {
-            currentContext.queryArgs.push(param)
-            const parameterIndex = currentContext.queryArgs.length
-            builtCondition += renderParameter(
-              parameterIndex,
-              currentContext.numberParameters ? parameterIndex : undefined
-            )
-          }
-        } else if (/^\?\d+$/.test(part)) {
-          // Numbered param like ?1, ?2 - only consume on first occurrence
-          const paramNum = part.slice(1)
-          if (!seenNumberedParams[paramNum]) {
-            seenNumberedParams[paramNum] = true
-            if (primitiveParamIndex >= primitiveParams.length) {
-              throw new ParameterMismatchError({
-                clause,
-                query: conditionStrings.join(' AND '),
-                expectedParams: Object.keys(seenNumberedParams).length + 1,
-                receivedParams: primitiveParams.length,
-              })
-            }
-            const param = primitiveParams[primitiveParamIndex++]
-            if (param instanceof Raw) {
-              numberedParamSql[paramNum] = renderRaw(param)
-            } else {
-              currentContext.queryArgs.push(param)
-              const displayIndex = hasRawParams ? ++numberedParamIndex : Number.parseInt(paramNum, 10)
-              numberedParamSql[paramNum] = renderParameter(
-                hasRawParams ? currentContext.queryArgs.length : parameterOffset + displayIndex,
-                displayIndex
-              )
-            }
-          }
-          builtCondition += numberedParamSql[paramNum]
-        } else if (part.startsWith('__SUBQUERY_TOKEN_') && part.endsWith('__')) {
-          if (!currentContext.subQueryPlaceholders || !currentContext.toSQLCompiler) {
-            throw new MissingSubqueryContextError()
-          }
-          const subQueryParams = currentContext.subQueryPlaceholders[part]
-          if (!subQueryParams) {
-            throw new SubqueryTokenError(part)
-          }
-          // The subquery's SQL is generated, and its arguments are added to the main query's argument list.
-          const subQuerySql = currentContext.toSQLCompiler(subQueryParams, currentContext.queryArgs)
-          builtCondition += `(${subQuerySql})`
-        } else {
-          builtCondition += part
-        }
-      }
-
-      mapSql(
-        conditionStr,
-        (code) => {
-          // Split by token, numbered param (?1, ?2), or bare ?
-          // Order matters: \?\d+ before \? to match numbered params first
-          code
-            .split(/(__SUBQUERY_TOKEN_\d+__|\?\d+|\?)/g)
-            .filter(Boolean)
-            .forEach(renderPart)
-          return code
-        },
-        (opaque) => {
-          // Question marks inside literals and comments aren't placeholders
-          builtCondition += renderRawSql(opaque)
-          return opaque
-        }
-      )
-      processedConditions.push(builtCondition)
-    }
-
-    if (primitiveParamIndex < primitiveParams.length && primitiveParams.length > 0) {
-      // Check primitiveParams.length to avoid error if no params were expected
+    const placeholders = readPlaceholders(conditionStrings, this.dialect)
+    if (placeholders.length !== primitiveParams.length) {
       throw new ParameterMismatchError({
         clause,
         query: conditionStrings.join(' AND '),
-        expectedParams: primitiveParamIndex,
+        expectedParams: placeholders.length,
         receivedParams: primitiveParams.length,
       })
     }
+
+    const { queryArgs } = currentContext
+    const { bare, numbered } = bindParameters(placeholders, primitiveParams)
+    const numberedSql = new Map<number, string>()
+    let bareIndex = 0
+
+    const bindArgument = (param: Primitive, displayIndex?: number): string => {
+      if (param instanceof Raw) return renderRaw(param)
+      queryArgs.push(param)
+      return renderParameter(queryArgs.length, displayIndex)
+    }
+
+    // When the numbers match the positions of the parameters, they are kept in the public query
+    const keepNumbers =
+      bare.length === 0 && primitiveParams.every((param, index) => numbered.has(index + 1) && !(param instanceof Raw))
+    if (keepNumbers) {
+      primitiveParams.forEach((param, index) => {
+        numberedSql.set(index + 1, bindArgument(param, index + 1))
+      })
+    }
+
+    const renderPart = (part: string): string => {
+      if (part === '?') {
+        return bindArgument(bare[bareIndex++]!, currentContext.numberParameters ? queryArgs.length + 1 : undefined)
+      }
+
+      if (/^\?\d+$/.test(part)) {
+        const number = Number(part.slice(1))
+        let sql = numberedSql.get(number)
+        if (sql === undefined) {
+          sql = bindArgument(numbered.get(number)!, queryArgs.length + 1)
+          numberedSql.set(number, sql)
+        }
+        return sql
+      }
+
+      if (/^__SUBQUERY_TOKEN_\d+__$/.test(part)) {
+        if (!currentContext.subQueryPlaceholders || !currentContext.toSQLCompiler) {
+          throw new MissingSubqueryContextError()
+        }
+        const subQueryParams = currentContext.subQueryPlaceholders[part]
+        if (!subQueryParams) {
+          throw new SubqueryTokenError(part)
+        }
+        // The subquery's SQL is generated, and its arguments are added to the main query's argument list.
+        return `(${currentContext.toSQLCompiler(subQueryParams, queryArgs)})`
+      }
+
+      return part
+    }
+
+    const processedConditions = conditionStrings.map((condition) =>
+      mapSql(
+        condition,
+        this.dialect,
+        // Split by token, numbered param (?1, ?2), or bare ?
+        // Order matters: \?\d+ before \? to match numbered params first
+        (code) =>
+          code
+            .split(/(__SUBQUERY_TOKEN_\d+__|\?\d+|\?)/g)
+            .map(renderPart)
+            .join(''),
+        // Question marks inside literals and comments aren't placeholders
+        renderRawSql
+      )
+    )
 
     if (processedConditions.length === 0) return ''
     if (processedConditions.length === 1) {

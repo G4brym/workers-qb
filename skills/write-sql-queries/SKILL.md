@@ -756,7 +756,7 @@ qb.transaction((tx) => {
     data: { balance: new Raw('balance - 100') },
     where: { conditions: 'id = ?', params: [1] }
   }).execute()
-  // Commits on success, rolls back on error. The callback can't be async
+  // Commits on success, rolls back on error. Never pass an async callback: queries after its first await would still be saved
 })
 ```
 

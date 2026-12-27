@@ -12,9 +12,24 @@ import {
   SelectAll,
   SelectOne,
 } from './interfaces'
+import { bindParameters, listParameters, readPlaceholders } from './parameters'
 import { TableSchema } from './schema'
 import { renderIdentifier } from './sql'
 import { mapSql, Query, QueryWithExtra, Raw } from './tools'
+
+type ParsedConditions = { conditions: string[]; params: Primitive[] }
+
+const NO_CONDITIONS: ParsedConditions = { conditions: [], params: [] }
+
+// Longer lists of rows are slow to plan in PostgreSQL as separate comparisons
+const MAX_COMPARED_ROWS = 500
+
+function getSubQuery(param: Primitive): SelectAll | undefined {
+  if (typeof param !== 'object' || param === null) return undefined
+  // Not checked with instanceof, as the builder can come from another copy of the package
+  if ('getOptions' in param && typeof param.getOptions === 'function') return param.getOptions()
+  return 'tableName' in param ? (param as SelectAll) : undefined
+}
 
 export interface PaginateOptions {
   page: number
@@ -133,16 +148,17 @@ export class SelectBuilder<
   }
 
   /**
-   * Validates the parameters of new conditions and replaces subqueries with tokens.
+   * Adds conditions to the ones that a clause already has, replacing subqueries with tokens.
    * Numbered placeholders (?1) are shared by all the conditions of a clause, so each one takes a parameter only the
    * first time it's used.
    */
   private _parseConditions(
     clause: 'WHERE' | 'HAVING',
-    existingConditions: string[],
+    existing: ParsedConditions,
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ) {
+    const { dialect } = this._options
     const inputConditions = Array.isArray(conditions) ? conditions : [conditions]
     const inputParams = params === undefined ? [] : Array.isArray(params) ? params : [params]
 
@@ -150,64 +166,66 @@ export class SelectBuilder<
     const subQueryPlaceholders = { ...this._options.subQueryPlaceholders }
     let subQueryTokenNextId = this._options.subQueryTokenNextId ?? 0
 
-    const seenNumbers = new Set<string>()
-    for (const condition of existingConditions) {
-      mapSql(condition, (code) => {
-        for (const match of code.matchAll(/\?(\d+)/g)) seenNumbers.add(match[1]!)
-        return code
+    const existingPlaceholders = readPlaceholders(existing.conditions, dialect)
+    const { bare, numbered } = bindParameters(existingPlaceholders, existing.params)
+
+    const newPlaceholders = readPlaceholders(inputConditions, dialect).filter(
+      (number) => number === undefined || !numbered.has(number)
+    )
+    const receivedParams = inputParams.filter((param) => param !== undefined).length
+    if (newPlaceholders.length !== inputParams.length || receivedParams !== inputParams.length) {
+      throw new ParameterMismatchError({
+        clause,
+        query: inputConditions.join(' AND '),
+        expectedParams: newPlaceholders.length,
+        receivedParams,
       })
     }
 
-    const parsedParams: Primitive[] = []
-    let expectedParams = 0
+    const added = bindParameters(newPlaceholders, inputParams)
+    for (const [number, param] of added.numbered) {
+      if (getSubQuery(param)) {
+        throw new InvalidConfigurationError(
+          `Subqueries can't be passed to the numbered placeholder ?${number}`,
+          'Use ? instead.'
+        )
+      }
+      numbered.set(number, param)
+    }
 
+    let bareIndex = 0
     const parsedConditions = inputConditions.map((condition) =>
-      mapSql(condition, (code) =>
-        code.replace(/\?(\d+)?/g, (placeholder, number: string | undefined) => {
-          if (number !== undefined) {
-            if (seenNumbers.has(number)) return placeholder
-            seenNumbers.add(number)
+      mapSql(condition, dialect, (code) =>
+        code.replace(/\?(?!\d)/g, () => {
+          const param = added.bare[bareIndex++]!
+          const subQuery = getSubQuery(param)
+          if (!subQuery) {
+            bare.push(param)
+            return '?'
           }
-
-          const param = inputParams[expectedParams++]
-          if (typeof param === 'object' && param !== null && ('tableName' in param || 'getOptions' in param)) {
-            if (number !== undefined) {
-              throw new InvalidConfigurationError(
-                `Subqueries can't be passed to the numbered placeholder ${placeholder}`,
-                'Use ? instead.'
-              )
-            }
-            const token = `__SUBQUERY_TOKEN_${subQueryTokenNextId++}__`
-            subQueryPlaceholders[token] = param instanceof SelectBuilder ? param.getOptions() : (param as SelectAll)
-            return token
-          }
-
-          if (param !== undefined) {
-            parsedParams.push(param)
-          }
-          return placeholder
+          const token = `__SUBQUERY_TOKEN_${subQueryTokenNextId++}__`
+          subQueryPlaceholders[token] = subQuery
+          return token
         })
       )
     )
 
-    if (expectedParams !== inputParams.length) {
-      throw new ParameterMismatchError({
-        clause,
-        query: inputConditions.join(' AND '),
-        expectedParams,
-        receivedParams: inputParams.length,
-      })
+    const allPlaceholders = readPlaceholders([...existing.conditions, ...parsedConditions], dialect)
+    return {
+      conditions: parsedConditions,
+      // The parameters of all the conditions, including the existing ones
+      params: listParameters(allPlaceholders, { bare, numbered }),
+      subQueryPlaceholders,
+      subQueryTokenNextId,
     }
-
-    return { conditions: parsedConditions, params: parsedParams, subQueryPlaceholders, subQueryTokenNextId }
   }
 
   where(
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = this._options.where as { conditions: string[]; params: Primitive[] } | undefined
-    const parsed = this._parseConditions('WHERE', existing?.conditions ?? [], conditions, params)
+    const existing = (this._options.where as ParsedConditions | undefined) ?? NO_CONDITIONS
+    const parsed = this._parseConditions('WHERE', existing, conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
@@ -215,8 +233,8 @@ export class SelectBuilder<
         subQueryPlaceholders: parsed.subQueryPlaceholders,
         subQueryTokenNextId: parsed.subQueryTokenNextId,
         where: {
-          conditions: [...(existing?.conditions ?? []), ...parsed.conditions],
-          params: [...(existing?.params ?? []), ...parsed.params],
+          conditions: [...existing.conditions, ...parsed.conditions],
+          params: parsed.params,
         },
       },
       this._fetchAll,
@@ -250,14 +268,14 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = this._options.where as { conditions: string[]; params: Primitive[] } | undefined
+    const existing = (this._options.where as ParsedConditions | undefined) ?? NO_CONDITIONS
 
     // If no existing conditions, treat as a regular where
-    if (!existing?.conditions.length) {
+    if (existing.conditions.length === 0) {
       return this.where(conditions, params)
     }
 
-    const parsed = this._parseConditions('WHERE', existing.conditions, conditions, params)
+    const parsed = this._parseConditions('WHERE', existing, conditions, params)
     const group = (items: string[]) => (items.length === 1 ? items[0] : `(${items.join(') AND (')})`)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
@@ -267,7 +285,7 @@ export class SelectBuilder<
         subQueryTokenNextId: parsed.subQueryTokenNextId,
         where: {
           conditions: [`(${group(existing.conditions)}) OR (${group(parsed.conditions)})`],
-          params: [...existing.params, ...parsed.params],
+          params: parsed.params,
         },
       },
       this._fetchAll,
@@ -536,16 +554,35 @@ export class SelectBuilder<
   }
 
   private _whereInList(operator: 'IN' | 'NOT IN', fields: string | string[], values: Primitive[] | Primitive[][]) {
-    // PostgreSQL treats the parameters of a VALUES list as text, so they can't be compared with other types of columns
-    if (!Array.isArray(fields)) {
-      const column = renderIdentifier(fields, `WHERE ${operator} column`)
-      return this.where(`${column} ${operator} (${values.map(() => '?').join(', ')})`, values as Primitive[])
+    const columns = (Array.isArray(fields) ? fields : [fields]).map((field) =>
+      renderIdentifier(field, `WHERE ${operator} column`)
+    )
+    const params = values.flat() as Primitive[]
+
+    if (columns.length === 1) {
+      return this.where(`${columns[0]} ${operator} (${values.map(() => '?').join(', ')})`, params)
     }
 
-    // SQLite only supports lists of rows with VALUES, so each row is compared separately
-    const row = fields.map((field) => `${renderIdentifier(field, `WHERE ${operator} column`)} = ?`).join(' AND ')
-    const rows = values.map(() => `(${row})`).join(' OR ')
-    return this.where(operator === 'IN' ? rows : `NOT (${rows})`, values.flat() as Primitive[])
+    const columnsSql = `(${columns.join(', ')})`
+    const rows = values.map(() => `(${columns.map(() => '?').join(', ')})`)
+    if (this._options.dialect !== 'postgres') {
+      return this.where(`${columnsSql} ${operator} (VALUES ${rows.join(', ')})`, params)
+    }
+
+    // PostgreSQL treats the parameters of a VALUES list as text, so they can't be compared with other types of columns
+    if (values.length <= MAX_COMPARED_ROWS) {
+      const row = `(${columns.map((column) => `${column} = ?`).join(' AND ')})`
+      const comparisons = values.map(() => row).join(' OR ')
+      return this.where(operator === 'IN' ? comparisons : `NOT (${comparisons})`, params)
+    }
+
+    // The first row, skipped by OFFSET, gives the types of the columns to the parameters
+    const table = renderIdentifier(this._options.tableName!, 'table name')
+    const types = columns.map((column) => `(SELECT ${column} FROM ${table} LIMIT 0)`).join(', ')
+    return this.where(
+      `${columnsSql} ${operator} (SELECT * FROM (VALUES (${types}), ${rows.join(', ')}) AS list OFFSET 1)`,
+      params
+    )
   }
 
   join(join: SelectAll['join']): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
@@ -782,8 +819,8 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = this._options.having as { conditions: string[]; params: Primitive[] } | undefined
-    const parsed = this._parseConditions('HAVING', existing?.conditions ?? [], conditions, params)
+    const existing = (this._options.having as ParsedConditions | undefined) ?? NO_CONDITIONS
+    const parsed = this._parseConditions('HAVING', existing, conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
       {
@@ -791,8 +828,8 @@ export class SelectBuilder<
         subQueryPlaceholders: parsed.subQueryPlaceholders,
         subQueryTokenNextId: parsed.subQueryTokenNextId,
         having: {
-          conditions: [...(existing?.conditions ?? []), ...parsed.conditions],
-          params: [...(existing?.params ?? []), ...parsed.params],
+          conditions: [...existing.conditions, ...parsed.conditions],
+          params: parsed.params,
         },
       },
       this._fetchAll,
@@ -1028,12 +1065,11 @@ export class SelectBuilder<
     ArrayResult<GenericResultWrapper, { id: number; parent: number; notused: number; detail: string }, IsAsync>
   > {
     const query = this._fetchAll(this._options as SelectAll)
-    const { sql, params } = query.toSQL()
-    const explainSql = `EXPLAIN QUERY PLAN ${sql}`
+    const explainSql = `EXPLAIN QUERY PLAN ${query.getStatement()}`
     const explainQuery = new Query<
       ArrayResult<GenericResultWrapper, { id: number; parent: number; notused: number; detail: string }, IsAsync>,
       IsAsync
-    >(query.executeMethod as any, explainSql, params, FetchTypes.ALL)
+    >(query.executeMethod as any, explainSql, query.arguments, FetchTypes.ALL, query.dialect)
     return explainQuery.execute()
   }
 }

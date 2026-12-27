@@ -22,9 +22,9 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
     const appliedMigrations: Array<{ name: string; sql: string }> = []
 
     for (const migration of await this.getUnapplied()) {
-      await this._builder.raw({ query: 'BEGIN' }).execute()
-
       try {
+        await this._builder.raw({ query: 'BEGIN' }).execute()
+
         await this._builder
           .raw({
             query: migration.sql,
@@ -42,7 +42,8 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
         await this._builder.raw({ query: 'COMMIT' }).execute()
         appliedMigrations.push(migration)
       } catch (error) {
-        await this._builder.raw({ query: 'ROLLBACK' }).execute()
+        // Sent directly, so that hooks can't leave the transaction open. A lost connection must not hide the error.
+        await (this._builder as PGQB).db.query({ text: 'ROLLBACK' }).catch(() => {})
         throw error
       }
     }
@@ -52,6 +53,7 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
 }
 
 export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, PGResult, true> {
+  protected dialect = 'postgres' as const
   public db: any
 
   constructor(db: any, options?: QueryBuilderOptions) {

@@ -329,7 +329,7 @@ The `SelectBuilder` provides methods to execute the built query and retrieve res
 *   `.execute()`: Executes the query and returns `ArrayResult` or `OneResult` based on the nature of the constructed query (e.g., if `.limit(1)` is used, it might behave like `fetchOne`).
 *   `.all()`: Explicitly executes as `fetchAll` and returns `ArrayResult`.
 *   `.one()`: Explicitly executes as `fetchOne` and returns `OneResult`.
-*   `.count()`: Counts the rows that the query returns, ignoring limit, offset and orderBy, and returns `CountResult`. With `groupBy`, `distinct` or set operations, it counts the resulting rows.
+*   `.count()`: Counts the rows that the query returns, ignoring limit, offset and orderBy, and returns `CountResult`. With `groupBy`, `distinct`, set operations or expressions in `fields`, it counts the resulting rows, so an aggregate without `groupBy` counts as one.
 *   `.getQueryAll()`: Returns the `Query` object for the SELECT query (useful for batch operations).
 *   `.getQueryOne()`: Returns the `Query` object for a single-row SELECT query.
 *   `.getOptions()`: Returns the current query builder options object.
@@ -1289,7 +1289,8 @@ qb.transaction((tx) => {
 });
 ```
 
-All changes are rolled back when the callback throws. The callback must be synchronous.
+All changes are rolled back when the callback throws. 
+**Never pass an `async` callback.** It throws and rolls back the queries that already ran, but the ones after its first `await` can't be stopped: they run outside of the transaction, and their changes are saved.
 
 ## Query Hooks
 
