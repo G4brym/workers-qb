@@ -32,16 +32,6 @@ const OPAQUE_PATTERNS = {
     'blockComment'
   ),
   postgres: opaquePattern('escapeString', 'string', 'identifier', 'dollarString', 'lineComment', 'blockComment'),
-  // Without brackets, which are identifiers in SQLite but arrays in PostgreSQL
-  unknown: opaquePattern(
-    'escapeString',
-    'string',
-    'identifier',
-    'backtickIdentifier',
-    'dollarString',
-    'lineComment',
-    'blockComment'
-  ),
 }
 
 /** PostgreSQL block comments can be nested. Returns the end of the one that starts at `start`, or -1. */
@@ -58,7 +48,7 @@ function findNestedCommentEnd(sql: string, start: number): number {
 
 /**
  * Rewrites the executable parts of a SQL string. Literals, quoted identifiers and comments go through `mapOpaque`,
- * which leaves them untouched by default.
+ * which leaves them untouched by default. Without a dialect, the whole string is considered executable.
  */
 export function mapSql(
   sql: string,
@@ -66,8 +56,13 @@ export function mapSql(
   mapCode: (code: string) => string,
   mapOpaque: (opaque: string) => string = (opaque) => opaque
 ): string {
+  // The syntax of literals depends on the database, so nothing is skipped when it's unknown. Adapters written in
+  // JavaScript can have any value here.
+  const dialectPattern = dialect && Object.hasOwn(OPAQUE_PATTERNS, dialect) ? OPAQUE_PATTERNS[dialect] : undefined
+  if (!dialectPattern) return mapCode(sql)
+
   // Copied, as the callbacks can also call this function
-  const pattern = new RegExp(OPAQUE_PATTERNS[dialect ?? 'unknown'])
+  const pattern = new RegExp(dialectPattern)
   let result = ''
   let offset = 0
   for (let match = pattern.exec(sql); match; match = pattern.exec(sql)) {
@@ -85,6 +80,9 @@ export function mapSql(
   }
   return result + mapCode(sql.slice(offset))
 }
+
+/** Replaced in conditions by the FROM clause of their query, including its joins */
+export const QUERY_SOURCE_TOKEN = '__QUERY_SOURCE_TOKEN__'
 
 export function renderRawSql(value: string): string {
   return value.replaceAll('?', RAW_QUESTION_MARK)

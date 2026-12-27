@@ -11,18 +11,28 @@ import {
   Primitive,
   SelectAll,
   SelectOne,
+  Where,
 } from './interfaces'
 import { bindParameters, listParameters, readPlaceholders } from './parameters'
 import { TableSchema } from './schema'
 import { renderIdentifier } from './sql'
-import { mapSql, Query, QueryWithExtra, Raw } from './tools'
+import { mapSql, QUERY_SOURCE_TOKEN, Query, QueryWithExtra, Raw } from './tools'
 
 type ParsedConditions = { conditions: string[]; params: Primitive[] }
 
-const NO_CONDITIONS: ParsedConditions = { conditions: [], params: [] }
+// Lists of rows are only compared one by one when they are short, as PostgreSQL is slow to plan and run long conditions
+const MAX_COMPARED_ROWS = 20
 
-// Longer lists of rows are slow to plan in PostgreSQL as separate comparisons
-const MAX_COMPARED_ROWS = 500
+/** Builders can be created with any of the formats that object queries accept */
+function parseWhere(where: Where | undefined): ParsedConditions {
+  if (!where) return { conditions: [], params: [] }
+  if (typeof where === 'string') return { conditions: [where], params: [] }
+  if (Array.isArray(where)) return { conditions: where, params: [] }
+  return {
+    conditions: Array.isArray(where.conditions) ? where.conditions : [where.conditions],
+    params: where.params == null ? [] : Array.isArray(where.params) ? where.params : [where.params],
+  }
+}
 
 function getSubQuery(param: Primitive): SelectAll | undefined {
   if (typeof param !== 'object' || param === null) return undefined
@@ -224,7 +234,7 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = (this._options.where as ParsedConditions | undefined) ?? NO_CONDITIONS
+    const existing = parseWhere(this._options.where)
     const parsed = this._parseConditions('WHERE', existing, conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(
@@ -268,7 +278,7 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = (this._options.where as ParsedConditions | undefined) ?? NO_CONDITIONS
+    const existing = parseWhere(this._options.where)
 
     // If no existing conditions, treat as a regular where
     if (existing.conditions.length === 0) {
@@ -577,8 +587,8 @@ export class SelectBuilder<
     }
 
     // The first row, skipped by OFFSET, gives the types of the columns to the parameters
-    const table = renderIdentifier(this._options.tableName!, 'table name')
-    const types = columns.map((column) => `(SELECT ${column} FROM ${table} LIMIT 0)`).join(', ')
+    // Without the joins, a column of a joined table would refer to the outer query, which runs the list for every row
+    const types = columns.map((column) => `(SELECT ${column} FROM ${QUERY_SOURCE_TOKEN} LIMIT 0)`).join(', ')
     return this.where(
       `${columnsSql} ${operator} (SELECT * FROM (VALUES (${types}), ${rows.join(', ')}) AS list OFFSET 1)`,
       params
@@ -819,7 +829,7 @@ export class SelectBuilder<
     conditions: string | Array<string>,
     params?: Primitive | Primitive[]
   ): SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync> {
-    const existing = (this._options.having as ParsedConditions | undefined) ?? NO_CONDITIONS
+    const existing = parseWhere(this._options.having)
     const parsed = this._parseConditions('HAVING', existing, conditions, params)
 
     return new SelectBuilder<Schema, GenericResultWrapper, GenericResult, IsAsync>(

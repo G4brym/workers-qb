@@ -31,7 +31,7 @@ export class DOQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
    */
   constructor(storage: DurableObjectStorage | SqlStorage, options?: QueryBuilderOptions<false>) {
     super(options)
-    if ('transactionSync' in storage) {
+    if (storage && 'transactionSync' in storage) {
       this.storage = storage
       this.db = storage.sql
     } else {

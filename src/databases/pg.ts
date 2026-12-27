@@ -43,7 +43,9 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
         appliedMigrations.push(migration)
       } catch (error) {
         // Sent directly, so that hooks can't leave the transaction open. A lost connection must not hide the error.
-        await (this._builder as PGQB).db.query({ text: 'ROLLBACK' }).catch(() => {})
+        try {
+          await (this._builder as PGQB).db.query({ text: 'ROLLBACK' })
+        } catch {}
         throw error
       }
     }

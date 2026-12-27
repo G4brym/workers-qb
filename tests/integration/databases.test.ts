@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test'
 import { Client } from 'pg'
 import { describe, expect, it } from 'vitest'
-import { D1QB, DOQB, FetchTypes, PGQB, QueryBuilderOptions, Raw } from '../../src'
+import { D1QB, DOQB, FetchTypes, PGQB, QueryBuilderOptions, Raw, SelectBuilder } from '../../src'
 
 // Awaiting the synchronous results of DOQB is harmless, so the same tests can run against every database
 type AnyQB = D1QB
@@ -268,6 +268,7 @@ for (const { name, enabled, run } of databases) {
           expect((await qb.select('items').fields('count(*) AS total_items').count()).results?.total).toBe(1)
           expect((await qb.select('items').fields(['max(n)', 'min(n)']).count()).results?.total).toBe(1)
           expect((await qb.select('items').fields(['upper(name)', 'n']).count()).results?.total).toBe(3)
+          expect((await qb.select('items').fields('DISTINCT name').count()).results?.total).toBe(2)
         }))
 
       it('paginates grouped queries', () =>
@@ -447,6 +448,54 @@ describe.skipIf(env.PG_URL === '')('PostgreSQL syntax', () => {
       expect(numbers(await joined.whereIn(['n', 'price'], prices).all())).toEqual([2])
       expect(Date.now() - start).toBeLessThan(4000)
     }))
+
+  it('runs long lists of rows once, also with columns of joined tables', () =>
+    pg.run(async (qb) => {
+      await qb.db.query('CREATE TABLE a AS SELECT i AS id FROM generate_series(1, 20000) i')
+      await qb.db.query(`CREATE TABLE b AS SELECT i AS a_id, 'k' || i AS k, i AS v FROM generate_series(1, 20000) i`)
+      await qb.db.query('ANALYZE a, b')
+
+      const rows = Array.from({ length: 600 }, (_, index) => [`k${index + 1}`, index + 1])
+      const plan = async (query: SelectBuilder<any, any, any>) => {
+        const statement = query.getQueryAll().getStatement()
+        const { results } = await qb
+          .raw({ query: `EXPLAIN ANALYZE ${statement}`, args: query.toSQL().params, fetchType: FetchTypes.ALL })
+          .execute()
+        return (results as any[]).map((row) => row['QUERY PLAN']).filter((line) => line.includes('Values Scan'))
+      }
+
+      const join = { table: 'b', on: 'b.a_id = a.id' }
+      const subquery = { tableName: 'b', where: { conditions: 'v > ?', params: [0] } }
+      for (const query of [
+        qb.select('a').fields('a.id').join(join).whereIn(['b.k', 'b.v'], rows),
+        qb.select('a').fields('a.id').join(join).whereIn(['k', 'v'], rows),
+        // The join can be added later, and have its own arguments
+        qb
+          .select('a')
+          .fields('a.id')
+          .whereIn(['b.k', 'b.v'], rows)
+          .join({ ...join, table: subquery, alias: 'b' }),
+      ]) {
+        expect(await plan(query)).toEqual([expect.stringMatching(/loops=1\)/)])
+        expect((await query.all()).results).toHaveLength(600)
+        expect((await query.count()).results?.total).toBe(600)
+      }
+
+      const others = qb.select('a').join(join).whereNotIn(['b.k', 'b.v'], rows)
+      expect(await plan(others)).toEqual([expect.stringMatching(/loops=1\)/)])
+      expect((await others.count()).results?.total).toBe(19400)
+    }))
+
+  it('keeps the error of a failed migration when the client is synchronous', async () => {
+    const client = {
+      query: ({ text }: { text: string }) => {
+        if (text.startsWith('DROP')) throw new Error('real error')
+        return { rows: [] }
+      },
+    }
+    const migrations = [{ name: '1', sql: 'DROP TABLE items' }]
+    await expect(new PGQB(client).migrations({ migrations }).apply()).rejects.toThrow('real error')
+  })
 
   it('rolls back failed migrations even if a hook rejects every query', () =>
     pg.run(async (qb) => {

@@ -399,6 +399,19 @@ const usersByRoleAndActive = await qb.fetchAll({
 console.log('Active users in role 2:', usersByRoleAndActive.results);
 ```
 
+### Numbered Parameters
+
+Use `?1`, `?2`... to repeat a value. The numbers are shared by all the `.where()` calls of a query, so each one takes a parameter only the first time it's used:
+
+```typescript
+const user = await qb.select('users')
+  .where('created_by = ?1 OR updated_by = ?1', userId)
+  .where('approved_by <> ?1')
+  .execute();
+```
+
+In a list of parameters, `?1` is the first one, `?2` the second, and so on, regardless of where they appear. If you mix them with `?`, each `?` takes the parameter at its position, and the numbers share the remaining ones in ascending order.
+
 ### `whereIn` Clause
 
 The `whereIn` method provides a convenient way to filter records based on a set of values for a specific column or columns.

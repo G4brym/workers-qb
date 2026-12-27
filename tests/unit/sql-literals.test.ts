@@ -3,7 +3,12 @@ import { FetchTypes, Query, Raw, SelectBuilder } from '../../src'
 import { trimQuery } from '../../src/tools'
 import { QuerybuilderTest } from '../utils'
 
-const qb = new QuerybuilderTest()
+class SQLiteTest extends QuerybuilderTest {
+  protected dialect = 'sqlite' as const
+  typeOf = (sql: string) => this._getQueryType(sql)
+}
+
+const qb = new SQLiteTest()
 
 describe('SQL literals', () => {
   it.each([
@@ -11,14 +16,22 @@ describe('SQL literals', () => {
     [`SELECT  'a  b'`, `SELECT 'a  b'`],
     [`SELECT  'it''s  a'   ,  1`, `SELECT 'it''s  a' , 1`],
     [`SELECT  "a  b"  FROM  t`, `SELECT "a  b" FROM t`],
+    [`SELECT  [it's  a]  ,  1`, `SELECT [it's  a] , 1`],
     ['SELECT  `a  b`  FROM  t', 'SELECT `a  b` FROM t'],
-    [`SELECT  E'a\\'  b'  ,  1`, `SELECT E'a\\'  b' , 1`],
-    ['SELECT  $fn$ a  b $fn$  ,  $$ c  d $$', 'SELECT $fn$ a  b $fn$ , $$ c  d $$'],
     [`SELECT  1 -- it's  one\n   ,  2`, `SELECT 1 -- it's  one\n , 2`],
     [`SELECT  1 /* it's  one */  ,  2`, `SELECT 1 /* it's  one */ , 2`],
     [`SELECT  'unterminated  string`, `SELECT 'unterminated string`],
   ])('trims %j', (query, expected) => {
-    expect(trimQuery(query)).toBe(expected)
+    expect(trimQuery(query, 'sqlite')).toBe(expected)
+  })
+
+  it.each([
+    [`SELECT  E'a\\'  b'  ,  1`, `SELECT E'a\\'  b' , 1`],
+    ['SELECT  $fn$ a  b $fn$  ,  $$ c  d $$', 'SELECT $fn$ a  b $fn$ , $$ c  d $$'],
+    [`SELECT  ARRAY['a  b',  'c']`, `SELECT ARRAY['a  b', 'c']`],
+    [`/* a  /* b */  don't */  SELECT  1`, `/* a  /* b */  don't */ SELECT 1`],
+  ])('trims %j in PostgreSQL', (query, expected) => {
+    expect(trimQuery(query, 'postgres')).toBe(expected)
   })
 
   it('only converts placeholders to PostgreSQL ones', () => {
@@ -26,7 +39,8 @@ describe('SQL literals', () => {
       () => Promise.resolve(),
       `SELECT '?', 'costs $9', "?" -- ?\n FROM t WHERE a = ? AND b = ?`,
       [1, 2],
-      FetchTypes.ALL
+      FetchTypes.ALL,
+      'postgres'
     )
     expect(query.toStatement('postgres')).toBe(`SELECT '?', 'costs $9', "?" -- ?\n FROM t WHERE a = $1 AND b = $2`)
   })
@@ -71,10 +85,6 @@ describe('builders from another copy of the package', () => {
 })
 
 describe('query types in hooks', () => {
-  class TypeTest extends QuerybuilderTest {
-    typeOf = (sql: string) => this._getQueryType(sql)
-  }
-
   it.each([
     ['select 1', 'SELECT'],
     ['-- comment\n DELETE FROM t', 'DELETE'],
@@ -82,10 +92,11 @@ describe('query types in hooks', () => {
     ['WITH x AS (SELECT 1) DELETE FROM t', 'DELETE'],
     ['WITH RECURSIVE "delete" (a) AS (SELECT (1)), y AS (SELECT 2) SELECT * FROM x', 'SELECT'],
     [`WITH x AS (SELECT ')') INSERT INTO t SELECT * FROM x`, 'INSERT'],
+    ['WITH d AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT * FROM d', 'DELETE'],
     ['CREATE TABLE t AS SELECT 1', 'RAW'],
     ['PRAGMA table_info(t)', 'RAW'],
   ])('%s is %s', (sql, type) => {
-    expect(new TypeTest().typeOf(sql)).toBe(type)
+    expect(qb.typeOf(sql)).toBe(type)
   })
 })
 
@@ -124,4 +135,42 @@ describe('insert', () => {
 
 it('exports SelectBuilder', () => {
   expect(qb.select('t')).toBeInstanceOf(SelectBuilder)
+})
+
+describe('adapters without a known dialect', () => {
+  it.each([undefined, 'mysql', 'toString'])('treats every question mark as a placeholder with %s', (dialect) => {
+    class Adapter extends QuerybuilderTest {
+      protected dialect = dialect as undefined
+    }
+    const query = new Adapter().select('t').where("s = 'it\\'s' AND id = ? AND s = 'b'", 1)
+    expect(query.toSQL()).toEqual({ sql: "SELECT * FROM t WHERE s = 'it\\'s' AND id = ? AND s = 'b'", params: [1] })
+  })
+})
+
+describe('public queries', () => {
+  it('numbers the parameters by the position of their arguments', () => {
+    const subquery = { tableName: 'u', where: { conditions: 'a = ?', params: [1] } }
+    const joined = qb.select('t').join({ table: subquery, alias: 'u', on: 't.id = u.id' })
+    expect(joined.where('t.b = ?1', 2).where('t.c = ?1').toSQL()).toEqual({
+      sql: 'SELECT * FROM t JOIN (SELECT * FROM u WHERE a = ?) AS u ON t.id = u.id WHERE (t.b = ?2) AND (t.c = ?2)',
+      params: [1, 2],
+    })
+    expect(qb.select('t').where('a IN ? AND b = ?1', [subquery, 2]).toSQL()).toEqual({
+      sql: 'SELECT * FROM t WHERE a IN (SELECT * FROM u WHERE a = ?) AND b = ?2',
+      params: [1, 2],
+    })
+  })
+})
+
+describe('SelectBuilder created with object conditions', () => {
+  it.each([
+    ['a = 1', []],
+    [['a = 1'], []],
+    [{ conditions: 'a = ?', params: 0 }, [0]],
+  ])('keeps %j', (where, params) => {
+    const { _fetchAll, _fetchOne } = qb.select('t')
+    const query = new SelectBuilder({ tableName: 't', where }, _fetchAll, _fetchOne).where('b = ?', 2).toSQL()
+    expect(query.sql).toMatch(/^SELECT \* FROM t WHERE \(a = [1?]\) AND \(b = \?\)$/)
+    expect(query.params).toEqual([...params, 2])
+  })
 })

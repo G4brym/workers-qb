@@ -58,7 +58,17 @@ import {
   renderOrderDirection,
   renderSetOperationType,
 } from './sql'
-import { mapSql, Query, QueryWithExtra, Raw, renderParameter, renderRaw, renderRawSql, SqlDialect } from './tools'
+import {
+  mapSql,
+  QUERY_SOURCE_TOKEN,
+  Query,
+  QueryWithExtra,
+  Raw,
+  renderParameter,
+  renderRaw,
+  renderRawSql,
+  SqlDialect,
+} from './tools'
 
 type ConditionContext = {
   subQueryPlaceholders?: Record<string, SelectAll>
@@ -66,6 +76,7 @@ type ConditionContext = {
   numberParameters?: boolean
   // Only provided by _select, as other statements don't support subqueries
   toSQLCompiler?: (params: SelectAll, queryArgs: any[]) => string
+  renderSource?: () => string
 }
 
 export class QueryBuilder<
@@ -75,7 +86,7 @@ export class QueryBuilder<
 > {
   protected options: QueryBuilderOptions<IsAsync>
   loggerWrapper = asyncLoggerWrapper
-  /** Used to parse SQL. Adapters of other databases can leave it undefined */
+  /** Syntax of the literals and comments that are kept as they are. Adapters of other databases can leave it undefined */
   protected dialect?: SqlDialect
 
   constructor(options?: QueryBuilderOptions<IsAsync>) {
@@ -136,7 +147,7 @@ export class QueryBuilder<
     let code = ''
     mapSql(
       sql,
-      this.dialect,
+      this.dialect ?? 'sqlite',
       (part) => {
         code += part
         return part
@@ -147,6 +158,9 @@ export class QueryBuilder<
       }
     )
 
+    // PostgreSQL can change data inside the CTEs of a SELECT
+    const cteChange = code.match(/\bAS\s+(?:(?:NOT\s+)?MATERIALIZED\s+)?\(\s*(INSERT|UPDATE|DELETE)\b/i)?.[1]
+
     // The statement of a WITH query comes after its CTEs, which are inside parentheses
     let depth = 0
     for (const [token] of code.matchAll(/[()]|[\p{L}_][\p{L}\p{N}\p{M}_$]*/gu)) {
@@ -154,6 +168,7 @@ export class QueryBuilder<
       else if (token === ')') depth -= 1
       else if (depth === 0) {
         const keyword = token.toUpperCase()
+        if (keyword === 'SELECT' && cteChange) return cteChange.toUpperCase() as 'INSERT' | 'UPDATE' | 'DELETE'
         if (keyword === 'SELECT' || keyword === 'INSERT' || keyword === 'UPDATE' || keyword === 'DELETE') return keyword
         if (!/^\s*WITH\b/i.test(code)) return 'RAW'
       }
@@ -590,6 +605,8 @@ export class QueryBuilder<
       subQueryPlaceholders: params.subQueryPlaceholders,
       queryArgs: currentQueryArgs,
       toSQLCompiler: this._select.bind(this),
+      renderSource: (): string =>
+        `${renderIdentifier(params.tableName, 'table name')}${this._join(params.join, context)}`,
     }
 
     // Build CTE clause (WITH ...) if present
@@ -644,9 +661,9 @@ export class QueryBuilder<
       return countRows()
     }
 
-    // Expressions can be aggregates, which return a single row
+    // Expressions can be aggregates, which return a single row, and DISTINCT can also be written in the fields
     const fields = Array.isArray(params.fields) ? params.fields : [params.fields ?? '*']
-    if (fields.some((field) => field instanceof Raw || field.includes('('))) {
+    if (fields.some((field) => field instanceof Raw || /\(|^\s*DISTINCT\b/i.test(field))) {
       return countRows()
     }
 
@@ -726,9 +743,12 @@ export class QueryBuilder<
       return renderParameter(queryArgs.length, displayIndex)
     }
 
-    // When the numbers match the positions of the parameters, they are kept in the public query
+    // When the numbers match the positions of the arguments, they are kept in the public query
     const keepNumbers =
-      bare.length === 0 && primitiveParams.every((param, index) => numbered.has(index + 1) && !(param instanceof Raw))
+      queryArgs.length === 0 &&
+      !conditionStrings.some((condition) => condition.includes('_TOKEN_')) &&
+      bare.length === 0 &&
+      primitiveParams.every((param, index) => numbered.has(index + 1) && !(param instanceof Raw))
     if (keepNumbers) {
       primitiveParams.forEach((param, index) => {
         numberedSql.set(index + 1, bindArgument(param, index + 1))
@@ -762,6 +782,13 @@ export class QueryBuilder<
         return `(${currentContext.toSQLCompiler(subQueryParams, queryArgs)})`
       }
 
+      if (part === QUERY_SOURCE_TOKEN) {
+        if (!currentContext.renderSource) {
+          throw new MissingSubqueryContextError()
+        }
+        return currentContext.renderSource()
+      }
+
       return part
     }
 
@@ -773,7 +800,7 @@ export class QueryBuilder<
         // Order matters: \?\d+ before \? to match numbered params first
         (code) =>
           code
-            .split(/(__SUBQUERY_TOKEN_\d+__|\?\d+|\?)/g)
+            .split(/(__SUBQUERY_TOKEN_\d+__|__QUERY_SOURCE_TOKEN__|\?\d+|\?)/g)
             .map(renderPart)
             .join(''),
         // Question marks inside literals and comments aren't placeholders

@@ -22,6 +22,7 @@ Here are the key steps to create a custom database adapter:
   *   Handle parameterized arguments.
   *   Format the database response into a `workers-qb` result object (`ArrayResult`, `OneResult`, or `GenericResultWrapper` for non-fetching queries).
   *   Return the formatted result object.
+  *   Set `protected dialect = 'sqlite' as const` (or `'postgres'`) if your database uses the same syntax for strings, quoted identifiers and comments. Their whitespace and question marks are then kept as they are. Leave it undefined for other databases, such as MySQL: every `?` is a placeholder, and repeated whitespace is collapsed.
 4.  **Implement `batchExecute` Method (Optional but Recommended):** If your database supports batch query execution, implement `batchExecute` to handle an array of `Query` objects efficiently. This can significantly improve performance for multiple queries.
 5.  **Implement `lazyExecute` Method (Optional):** If your database and client library support lazy or streaming result sets, you can implement `lazyExecute` to return an `Iterable` or `AsyncIterable` of results for memory-efficient handling of large datasets.
 6.  **Migrations (Optional):** You can also extend or adapt the `migrationsBuilder` classes (`syncMigrationsBuilder`, `asyncMigrationsBuilder`) if you want to provide migration support for your custom database adapter.
@@ -45,6 +46,7 @@ interface SQLiteResultWrapper { // Define a wrapper type for SQLite results
 }
 
 export class SQLiteQB extends QueryBuilder<SQLiteResultWrapper, false> { // Sync adapter example
+  protected dialect = 'sqlite' as const;
   private db: Database.Database;
 
   constructor(dbPath: string, options?: QueryBuilderOptions<false>) {
