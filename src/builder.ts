@@ -456,12 +456,13 @@ export class QueryBuilder<
   }
 
   protected _parse_where_arguments(value?: Where): Array<any> {
-    const context: ConditionContext = { queryArgs: [] }
+    // Only the arguments are used, so it doesn't matter which table is rendered
+    const context: ConditionContext = { queryArgs: [], renderSource: () => '' }
     this._where(value, context)
     return context.queryArgs
   }
 
-  protected _onConflict(resolution?: ConflictTypes | `${ConflictTypes}` | ConflictUpsert): string {
+  protected _onConflict(resolution?: ConflictTypes | `${ConflictTypes}` | ConflictUpsert, tableName?: string): string {
     if (resolution) {
       if (typeof resolution === 'object') {
         const columns = Array.isArray(resolution.column) ? resolution.column : [resolution.column]
@@ -473,6 +474,8 @@ export class QueryBuilder<
         })
           .getStatement()
           .replace(' _REPLACE_', '') // Replace here is to lint the query
+          // Conditions can also read the types of the columns from the table
+          .replaceAll('FROM _REPLACE_ ', () => `FROM ${tableName} `)
 
         return ` ON CONFLICT (${columns
           .map((column) => renderIdentifier(column, 'conflict column'))
@@ -517,7 +520,7 @@ export class QueryBuilder<
     let orConflict = ''
     let onConflict = ''
     if (params.onConflict && typeof params.onConflict === 'object') {
-      onConflict = this._onConflict(params.onConflict)
+      onConflict = this._onConflict(params.onConflict, renderIdentifier(params.tableName, 'table name'))
 
       index += this._parse_where_arguments(params.onConflict?.where).length
 
@@ -554,7 +557,11 @@ export class QueryBuilder<
   protected _update(params: Update): string {
     const whereParamsLength = this._parse_where_arguments(params.where).length
 
-    const whereString = this._where(params.where, { queryArgs: [], numberParameters: true })
+    const whereString = this._where(params.where, {
+      queryArgs: [],
+      numberParameters: true,
+      renderSource: () => renderIdentifier(params.tableName, 'table name'),
+    })
 
     const set: Array<string> = []
     let index = 1
@@ -583,7 +590,10 @@ export class QueryBuilder<
       `DELETE
             FROM ${renderIdentifier(params.tableName, 'table name')}` +
       this._indexedBy(params.indexedBy) +
-      this._where(params.where) +
+      this._where(params.where, {
+        queryArgs: [],
+        renderSource: () => renderIdentifier(params.tableName, 'table name'),
+      }) +
       this._orderBy(params.orderBy) +
       this._limit(params.limit) +
       this._offset(params.offset) +

@@ -209,6 +209,37 @@ for (const { name, enabled, run } of databases) {
         }))
     })
 
+    describe('conditions of a builder', () => {
+      it.each([20, 21, 40])('can be reused in other queries with %i rows', (length) =>
+        run(async (qb) => {
+          await qb.createTable({ tableName: 'items', schema: 'id INTEGER PRIMARY KEY, name TEXT, n INTEGER' }).execute()
+          const data = [1, 2, 3].map((id) => ({ id, name: 'a', n: id }))
+          await qb.insert({ tableName: 'items', data }).execute()
+          const rows = Array.from({ length }, (_, index) => ['a', index + 2])
+          const { where } = qb.select('items').whereIn(['items.name', 'items.n'], rows).getOptions()
+          const names = async () =>
+            (await qb.select('items').fields('name').orderBy('id').all()).results?.map((row) => row.name)
+
+          await qb
+            .insert({
+              tableName: 'items',
+              data: data.map((row) => ({ ...row, name: 'x' })),
+              onConflict: { column: 'id', data: { name: new Raw(`'a' || excluded.name`) }, where },
+            })
+            .execute()
+          expect(await names()).toEqual(['a', 'ax', 'ax'])
+
+          await qb.update({ tableName: 'items', data: { name: 'a' } }).execute()
+          await qb.update({ tableName: 'items', data: { name: 'b' }, where }).execute()
+          expect(await names()).toEqual(['a', 'b', 'b'])
+
+          await qb.update({ tableName: 'items', data: { name: 'a' } }).execute()
+          await qb.delete({ tableName: 'items', where: where! }).execute()
+          expect(numbers(await qb.select('items').all())).toEqual([1])
+        })
+      )
+    })
+
     describe('numbered parameters', () => {
       it('binds each number to the value it received', () =>
         run(async (qb) => {
