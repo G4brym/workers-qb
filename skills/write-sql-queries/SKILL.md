@@ -707,13 +707,12 @@ console.log(plan.results);
 Register middleware-style hooks for all queries:
 
 ```typescript
-// beforeQuery - modify queries before execution
+// beforeQuery - inspect, replace (by returning a query) or cancel (by throwing) queries
+// Never isolate tenants by editing the SQL text here: start from qb.select('users').where('tenant_id = ?', id)
 qb.beforeQuery((query, type) => {
-  // Add tenant filter to all queries
-  if (type !== 'INSERT' && type !== 'RAW') {
-    query.query = query.query.replace('WHERE', `WHERE tenant_id = ${tenantId} AND`)
+  if (type === 'DELETE' && !query.query.includes('WHERE')) {
+    throw new Error('DELETE without WHERE is not allowed')
   }
-  return query
 })
 
 // afterQuery - log, modify results, record metrics
@@ -744,21 +743,20 @@ const results = await qb.transaction(async (tx) => {
 })
 ```
 
-### DOQB Transactions (sync, SQLite BEGIN/COMMIT)
+### DOQB Transactions (sync, `storage.transactionSync`)
 
 ```typescript
-// DOQB uses SQLite's native transaction support
-// Should be called within blockConcurrencyWhile for proper isolation
-this.ctx.blockConcurrencyWhile(() => {
-  qb.transaction((tx) => {
-    tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute()
-    tx.update({
-      tableName: 'users',
-      data: { balance: new Raw('balance - 100') },
-      where: { conditions: 'id = ?', params: [1] }
-    }).execute()
-    // Automatically commits on success, rolls back on error
-  })
+// Requires the whole storage: new DOQB(ctx.storage), not new DOQB(ctx.storage.sql)
+const qb = new DOQB(this.ctx.storage)
+
+qb.transaction((tx) => {
+  tx.insert({ tableName: 'orders', data: { user_id: 1, total: 100 } }).execute()
+  tx.update({
+    tableName: 'users',
+    data: { balance: new Raw('balance - 100') },
+    where: { conditions: 'id = ?', params: [1] }
+  }).execute()
+  // Commits on success, rolls back on error. Never pass an async callback: queries after its first await would still be saved
 })
 ```
 

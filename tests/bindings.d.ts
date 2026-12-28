@@ -1,8 +1,11 @@
-export type Env = {
-  DB: D1Database
-  TEST_DO: DurableObjectNamespace
-}
+export type Env = Cloudflare.Env
 
-declare module 'cloudflare:test' {
-  interface ProvidedEnv extends Env {}
+declare global {
+  namespace Cloudflare {
+    interface Env {
+      DB: D1Database
+      TEST_DO: DurableObjectNamespace
+      PG_URL: string
+    }
+  }
 }

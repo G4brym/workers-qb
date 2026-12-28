@@ -1,19 +1,11 @@
 import { ConflictTypes, FetchTypes, JoinTypes, OrderTypes, SetOperationType } from './enums'
 import { SelectBuilder } from './modularBuilder'
 import { ColumnName, TableName, TableSchema } from './schema'
-import { Raw } from './tools'
+import { Raw, SqlDialect } from './tools'
 import { Merge } from './typefest'
 
 export type Primitive =
-  | null
-  | string
-  | number
-  | boolean
-  | bigint
-  | ArrayBuffer
-  | Raw
-  | SelectAll
-  | SelectBuilder<any, any, any>
+  null | string | number | boolean | bigint | ArrayBuffer | Raw | SelectAll | SelectBuilder<any, any, any>
 
 export type QueryLoggerMeta = {
   duration?: number
@@ -80,6 +72,8 @@ export type SelectOne = {
   offset?: number
   subQueryPlaceholders?: Record<string, SelectAll>
   subQueryTokenNextId?: number
+  /** Set by the query builder that created the query */
+  dialect?: SqlDialect
   /** Enable DISTINCT selection. Can be true for simple DISTINCT or an array of columns for DISTINCT ON */
   distinct?: boolean | Array<SqlExpression>
 }

@@ -20,7 +20,9 @@ To work with Durable Objects storage using `workers-qb`, you will use the `DOQB`
 
 ## Connecting to Durable Objects Storage
 
-Within your Durable Object class, you can access the `DurableObjectStorage` instance through `this.storage.sql`. Pass this instance to the `DOQB` constructor.
+Within your Durable Object class, pass the `DurableObjectStorage` instance (`this.ctx.storage`) to the `DOQB` constructor.
+
+Passing only its SQL API (`this.ctx.storage.sql`) is also supported, but [transactions](../advanced-queries.md#durable-objects-transactions) won't be available.
 
 **Example: Connecting to Durable Objects Storage in a Durable Object Class**
 
@@ -46,7 +48,7 @@ export class MyDurableObject extends DurableObject {
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
     // Initialize DOQB with schema for type-safe queries
-    this.#qb = new DOQB<Schema>(this.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
 
     // Run schema migrations or table creations in the constructor,
     // wrapped in blockConcurrencyWhile to ensure they complete before other operations.
@@ -112,7 +114,7 @@ export class MyDurableObject extends DurableObject {
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.#qb = new DOQB<Schema>(this.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
 
     this.ctx.blockConcurrencyWhile(async () => {
       // Create table (if not exists) - good practice in constructor
@@ -182,7 +184,7 @@ export class MyDurableObject extends DurableObject {
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.#qb = new DOQB<Schema>(this.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
     // Assuming table 'items' is created in constructor as shown in the previous example
   }
 
@@ -247,7 +249,7 @@ export class MyDurableObject extends DurableObject {
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.#qb = new DOQB<Schema>(this.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
     // ... table creation ...
   }
 

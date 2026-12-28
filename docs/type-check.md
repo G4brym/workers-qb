@@ -259,7 +259,7 @@ import { D1QB, DOQB, PGQB } from 'workers-qb'
 const d1qb = new D1QB<Schema>(env.DB)
 
 // Durable Objects (sync)
-const doqb = new DOQB<Schema>(ctx.storage.sql)
+const doqb = new DOQB<Schema>(ctx.storage)
 
 // PostgreSQL (async)
 const pgqb = new PGQB<Schema>(client)

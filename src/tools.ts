@@ -5,6 +5,85 @@ const RAW_QUESTION_MARK = '\u001fworkers_qb_raw_question_mark\u001f'
 const PARAMETER_PATTERN = /\u001eworkers_qb_parameter:(\d+):(\d+)\u001e/g
 const INTERNAL_TOKEN_PATTERN = /\u001fworkers_qb_raw_question_mark\u001f|\u001eworkers_qb_parameter:(\d+):(\d+)\u001e/g
 
+export type SqlDialect = 'postgres' | 'sqlite'
+
+const OPAQUE_SQL = {
+  escapeString: String.raw`\b[eE]'[^'\\]*(?:(?:\\[\s\S]|'')[^'\\]*)*'`,
+  string: String.raw`'[^']*(?:''[^']*)*'`,
+  identifier: String.raw`"[^"]*(?:""[^"]*)*"`,
+  backtickIdentifier: '`[^`]*(?:``[^`]*)*`',
+  bracketIdentifier: String.raw`\[[^\]]*\]`,
+  dollarString: String.raw`(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$)[\s\S]*?\1`,
+  lineComment: String.raw`--[^\n]*(?:\n|$)`,
+  blockComment: String.raw`/\*[\s\S]*?\*/`,
+}
+
+function opaquePattern(...names: Array<keyof typeof OPAQUE_SQL>): RegExp {
+  return new RegExp(names.map((name) => OPAQUE_SQL[name]).join('|'), 'g')
+}
+
+const OPAQUE_PATTERNS = {
+  sqlite: opaquePattern(
+    'string',
+    'identifier',
+    'backtickIdentifier',
+    'bracketIdentifier',
+    'lineComment',
+    'blockComment'
+  ),
+  postgres: opaquePattern('escapeString', 'string', 'identifier', 'dollarString', 'lineComment', 'blockComment'),
+}
+
+/** PostgreSQL block comments can be nested. Returns the end of the one that starts at `start`, or -1. */
+function findNestedCommentEnd(sql: string, start: number): number {
+  let depth = 0
+  const pattern = /\/\*|\*\//g
+  pattern.lastIndex = start
+  for (let match = pattern.exec(sql); match; match = pattern.exec(sql)) {
+    depth += match[0] === '/*' ? 1 : -1
+    if (depth === 0) return pattern.lastIndex
+  }
+  return -1
+}
+
+/**
+ * Rewrites the executable parts of a SQL string. Literals, quoted identifiers and comments go through `mapOpaque`,
+ * which leaves them untouched by default. Without a dialect, the whole string is considered executable.
+ */
+export function mapSql(
+  sql: string,
+  dialect: SqlDialect | undefined,
+  mapCode: (code: string) => string,
+  mapOpaque: (opaque: string) => string = (opaque) => opaque
+): string {
+  // The syntax of literals depends on the database, so nothing is skipped when it's unknown. Adapters written in
+  // JavaScript can have any value here.
+  const dialectPattern = dialect && Object.hasOwn(OPAQUE_PATTERNS, dialect) ? OPAQUE_PATTERNS[dialect] : undefined
+  if (!dialectPattern) return mapCode(sql)
+
+  // Copied, as the callbacks can also call this function
+  const pattern = new RegExp(dialectPattern)
+  let result = ''
+  let offset = 0
+  for (let match = pattern.exec(sql); match; match = pattern.exec(sql)) {
+    let end = pattern.lastIndex
+    if (dialect === 'postgres' && match[0].startsWith('/*')) {
+      end = findNestedCommentEnd(sql, match.index)
+      if (end === -1) {
+        pattern.lastIndex = match.index + 2
+        continue
+      }
+      pattern.lastIndex = end
+    }
+    result += mapCode(sql.slice(offset, match.index)) + mapOpaque(sql.slice(match.index, end))
+    offset = end
+  }
+  return result + mapCode(sql.slice(offset))
+}
+
+/** Replaced in conditions by the FROM clause of their query, including its joins */
+export const QUERY_SOURCE_TOKEN = '__QUERY_SOURCE_TOKEN__'
+
 export function renderRawSql(value: string): string {
   return value.replaceAll('?', RAW_QUESTION_MARK)
 }
@@ -95,10 +174,11 @@ export class Query<Result = any, IsAsync extends boolean = true> {
     executeMethod: (query: Query<Result, IsAsync>) => MaybeAsync<IsAsync, Result>,
     query: string,
     args?: Primitive[],
-    fetchType?: FetchTypes
+    fetchType?: FetchTypes,
+    public readonly dialect?: SqlDialect
   ) {
     this.executeMethod = executeMethod
-    this.statement = trimQuery(query)
+    this.statement = trimQuery(query, dialect)
     this._query = renderPublicQuery(this.statement)
     this.arguments = args
     this.fetchType = fetchType
@@ -113,7 +193,7 @@ export class Query<Result = any, IsAsync extends boolean = true> {
   }
 
   set query(query: string) {
-    const replacement = trimQuery(query)
+    const replacement = trimQuery(query, this.dialect)
     this.statement = preserveInternalTokens(this.statement, this._query, replacement)
     this._query = replacement
   }
@@ -122,18 +202,22 @@ export class Query<Result = any, IsAsync extends boolean = true> {
     return this.statement
   }
 
-  toStatement(dialect: 'postgres' | 'sqlite'): string {
+  toStatement(dialect: SqlDialect): string {
     let statement = this.statement.replace(PARAMETER_PATTERN, (_, index) =>
       dialect === 'postgres' ? `$${index}` : `?${index}`
     )
 
     if (dialect === 'postgres') {
-      const maxNumbered = Math.max(
-        0,
-        ...[...statement.matchAll(/[?$](\d+)/g)].map((match) => Number.parseInt(match[1]!, 10))
+      let paramIndex = 0
+      mapSql(statement, dialect, (code) => {
+        for (const match of code.matchAll(/[?$](\d+)/g)) {
+          paramIndex = Math.max(paramIndex, Number.parseInt(match[1]!, 10))
+        }
+        return code
+      })
+      statement = mapSql(statement, dialect, (code) =>
+        code.replace(/\?(\d+)?/g, (_, index) => (index !== undefined ? `$${index}` : `$${++paramIndex}`))
       )
-      let paramIndex = maxNumbered
-      statement = statement.replace(/\?(\d+)?/g, (_, index) => (index !== undefined ? `$${index}` : `$${++paramIndex}`))
     }
 
     return restoreRawQuestionMarks(statement)
@@ -176,22 +260,13 @@ export class Query<Result = any, IsAsync extends boolean = true> {
       return this.query
     }
 
-    let debugSql = this.statement.replace(PARAMETER_PATTERN, (_, index) =>
-      formatDebugParam(this.arguments?.[Number.parseInt(index, 10) - 1])
-    )
-    const params = [...this.arguments]
-
-    // Replace numbered parameters first (?1, ?2, etc.)
-    debugSql = debugSql.replace(/\?(\d+)/g, (_, num) => {
-      const index = Number.parseInt(num, 10) - 1
-      return formatDebugParam(params[index])
-    })
-
-    // Then replace unnumbered parameters
     let paramIndex = 0
-    debugSql = debugSql.replace(/\?(?!\d)/g, () => {
-      return formatDebugParam(params[paramIndex++])
-    })
+    const debugSql = mapSql(this.statement, this.dialect, (code) =>
+      code.replace(/\u001eworkers_qb_parameter:(\d+):\d+\u001e|\?(\d+)?/g, (_, tokenIndex, numberedIndex) => {
+        const index = tokenIndex ?? numberedIndex
+        return formatDebugParam(this.arguments?.[index !== undefined ? Number.parseInt(index, 10) - 1 : paramIndex++])
+      })
+    )
 
     return restoreRawQuestionMarks(debugSql)
   }
@@ -221,19 +296,30 @@ export class QueryWithExtra<GenericResultWrapper, Result = any, IsAsync extends 
     query: string,
     countQuery: string,
     args?: Primitive[],
-    fetchType?: FetchTypes
+    fetchType?: FetchTypes,
+    dialect?: SqlDialect
   ) {
-    super(executeMethod, query, args, fetchType)
+    super(executeMethod, query, args, fetchType, dialect)
     this.countQuery = countQuery
   }
 
   count(): MaybeAsync<IsAsync, CountResult<GenericResultWrapper>> {
-    return this.executeMethod(
-      new Query(this.executeMethod, this.countQuery, this.arguments, FetchTypes.ONE)
-    ) as MaybeAsync<IsAsync, CountResult<GenericResultWrapper>>
+    const result: any = this.executeMethod(
+      new Query(this.executeMethod, this.countQuery, this.arguments, FetchTypes.ONE, this.dialect)
+    )
+    return (result instanceof Promise ? result.then(normalizeCount) : normalizeCount(result)) as MaybeAsync<
+      IsAsync,
+      CountResult<GenericResultWrapper>
+    >
   }
 }
 
-export function trimQuery(query: string): string {
-  return query.replace(/\s\s+/g, ' ')
+// node-postgres returns count(*) as a string, because it is a 64-bit integer
+function normalizeCount(result: any): any {
+  if (typeof result?.results?.total !== 'string') return result
+  return { ...result, results: { ...result.results, total: Number(result.results.total) } }
+}
+
+export function trimQuery(query: string, dialect?: SqlDialect): string {
+  return mapSql(query, dialect, (code) => code.replace(/\s\s+/g, ' '))
 }

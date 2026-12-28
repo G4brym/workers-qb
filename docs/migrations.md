@@ -133,7 +133,7 @@ export class MyDurableObject extends DurableObject {
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
 
-    this.#qb = new DOQB<Schema>(this.ctx.storage.sql);
+    this.#qb = new DOQB<Schema>(this.ctx.storage);
     // Note: blockConcurrencyWhile expects a Promise, so we use async wrapper
     // even though DOQB operations are synchronous
     void this.ctx.blockConcurrencyWhile(async () => {

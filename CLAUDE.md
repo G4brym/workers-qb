@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build Commands
 
 ```bash
-npm run build        # Build library (tsup → dist/)
+npm run build        # Build library (tsdown → dist/)
 npm run lint         # Lint and auto-fix with Biome
 npm run test         # Run all tests (requires npm install first)
 npm run test:types   # Type-check tests only
@@ -44,7 +44,7 @@ The `IsAsync` generic parameter controls sync vs async behavior:
 
 ```typescript
 // Inside Durable Object
-const qb = new DOQB(this.ctx.storage.sql);
+const qb = new DOQB(this.ctx.storage);
 
 // CORRECT - no await
 const result = qb.fetchAll({ tableName: 'users' }).execute();
@@ -62,7 +62,9 @@ Exception: Lazy queries (`fetchAll` with `lazy: true`) return an Iterable, use `
 
 ## Testing
 
-Tests use `@cloudflare/vitest-pool-workers` to run in a Workers-like environment with D1 and Durable Objects. Integration tests are in `tests/integration/`, unit tests in `tests/unit/`.
+Tests use `@cloudflare/vitest-plugin` to run in the Workers runtime with D1 and Durable Objects. Integration tests are in `tests/integration/`, unit tests in `tests/unit/`.
+
+`tests/integration/databases.test.ts` runs the same tests against D1, Durable Objects and PostgreSQL. The PostgreSQL ones are skipped unless `PG_URL` is set (see `DEVELOPMENT.md`).
 
 ## Documentation
 

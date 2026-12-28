@@ -210,7 +210,7 @@ describe('Select Builder', () => {
     }
   })
 
-  it('count should remove group by', async () => {
+  it('count should count the groups when there is a group by', async () => {
     for (const result of [
       (await new QuerybuilderTest()
         .fetchAll({
@@ -220,7 +220,9 @@ describe('Select Builder', () => {
         })
         .count()) as unknown as TestQueryResult,
     ]) {
-      expect(result.results.query).toEqual('SELECT count(*) as total FROM testTable LIMIT 1')
+      expect(result.results.query).toEqual(
+        'SELECT count(*) as total FROM (SELECT * FROM testTable GROUP BY field) AS count_query LIMIT 1'
+      )
       expect(result.results.arguments).toEqual([])
       expect(result.results.fetchType).toEqual('ONE')
     }
@@ -919,7 +921,7 @@ describe('Select Builder', () => {
   it('select whereIn single field', async () => {
     const result = new QuerybuilderTest().select('testTable').whereIn('field', [1, 2, 3, 4]).getQueryAll()
 
-    expect(result.query).toEqual('SELECT * FROM testTable WHERE (field) IN (VALUES (?), (?), (?), (?))')
+    expect(result.query).toEqual('SELECT * FROM testTable WHERE field IN (?, ?, ?, ?)')
     expect(result.arguments).toEqual([1, 2, 3, 4])
     expect(result.fetchType).toEqual('ALL')
   })
@@ -1388,7 +1390,7 @@ describe('WHERE convenience methods', () => {
       .whereNotIn('status', ['banned', 'suspended'])
       .getQueryAll()
 
-    expect(result.query).toEqual('SELECT * FROM testTable WHERE (status) NOT IN (VALUES (?), (?))')
+    expect(result.query).toEqual('SELECT * FROM testTable WHERE status NOT IN (?, ?)')
     expect(result.arguments).toEqual(['banned', 'suspended'])
   })
 

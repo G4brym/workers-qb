@@ -22,9 +22,9 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
     const appliedMigrations: Array<{ name: string; sql: string }> = []
 
     for (const migration of await this.getUnapplied()) {
-      await this._builder.raw({ query: 'BEGIN' }).execute()
-
       try {
+        await this._builder.raw({ query: 'BEGIN' }).execute()
+
         await this._builder
           .raw({
             query: migration.sql,
@@ -42,7 +42,10 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
         await this._builder.raw({ query: 'COMMIT' }).execute()
         appliedMigrations.push(migration)
       } catch (error) {
-        await this._builder.raw({ query: 'ROLLBACK' }).execute()
+        // Sent directly, so that hooks can't leave the transaction open. A lost connection must not hide the error.
+        try {
+          await (this._builder as PGQB).db.query({ text: 'ROLLBACK' })
+        } catch {}
         throw error
       }
     }
@@ -52,6 +55,7 @@ class PGMigrationsBuilder extends asyncMigrationsBuilder<PGResult> {
 }
 
 export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, PGResult, true> {
+  protected dialect = 'postgres' as const
   public db: any
 
   constructor(db: any, options?: QueryBuilderOptions) {
@@ -72,19 +76,20 @@ export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
   }
 
   async execute(query: Query) {
-    return await this.loggerWrapper(query, this.options.logger, async () => {
-      const queryString = query.toStatement('postgres')
+    const startTime = Date.now()
+    const processedQuery = await this._runBeforeQuery(query, 'postgres')
 
+    const result = await this.loggerWrapper(query, this.options.logger, async () => {
       let result
 
-      if (query.arguments) {
+      if (processedQuery.args) {
         result = await this.db.query({
-          values: query.arguments,
-          text: queryString,
+          values: processedQuery.args,
+          text: processedQuery.query,
         })
       } else {
         result = await this.db.query({
-          text: queryString,
+          text: processedQuery.query,
         })
       }
 
@@ -103,5 +108,11 @@ export class PGQB<Schema extends TableSchema = {}> extends QueryBuilder<Schema, 
         rowCount: result.rowCount,
       }
     })
+
+    if (this.options.afterQuery) {
+      return await this.options.afterQuery(result, processedQuery, Date.now() - startTime)
+    }
+
+    return result
   }
 }

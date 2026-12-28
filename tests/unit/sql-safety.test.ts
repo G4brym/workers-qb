@@ -105,7 +105,7 @@ describe('SQL fragment safety', () => {
       tableName: 'users',
       where: {
         conditions: 'created_at < ?3 AND updated_at < ?2 AND id = ?1',
-        params: [new Raw('CURRENT_TIMESTAMP'), new Raw('CURRENT_TIMESTAMP'), 42],
+        params: [42, new Raw('CURRENT_TIMESTAMP'), new Raw('CURRENT_TIMESTAMP')],
       },
     })
 

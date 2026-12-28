@@ -4,9 +4,7 @@
 
 You need to have [Node.js](https://nodejs.org/en/download/) installed. Node includes npm as its default package manager.
 
-Open the whole package folder with a good code editor, preferably [Visual Studio Code](https://code.visualstudio.com/download). Consider installing VS Code extensions [ES Lint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) and [Prettier](https://marketplace.visualstudio.com/items?itemName=esbenp.prettier-vscode).
-
-In the VS Code top menu: **Terminal** -> **New Terminal**
+Formatting and linting use [Biome](https://biomejs.dev/), which has [editor extensions](https://biomejs.dev/guides/editors/first-party-extensions/).
 
 ### Install dependencies
 
@@ -18,27 +16,44 @@ npm i
 
 ### Write your code
 
-Write your code in **src** folder, and unit test in **test** folder.
+Write your code in the **src** folder, and tests in the **tests** folder. Check the format and lint rules, fixing what can be fixed automatically, with:
 
-The VS Code shortcuts for formatting of a code file are: <kbd>Shift</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd> (Windows); <kbd>Shift</kbd> + <kbd>Option (Alt)</kbd> + <kbd>F</kbd> (MacOS); <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd> (Linux).
+```bash
+npm run lint
+```
 
 ### Test
 
-Test your code with Jest framework:
+Tests run with [Vitest](https://vitest.dev/) inside the Workers runtime, with local D1 databases and Durable Objects:
 
 ```bash
 npm run test
 ```
 
+The PostgreSQL tests are skipped unless `PG_URL` points to a database:
+
+```bash
+docker run -d --rm --name workers-qb-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:18-alpine
+PG_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres npm run test
+```
+
 ### Build
 
-Build production (distribution) files in your **dist** folder:
+Build the production files in the **dist** folder:
 
 ```bash
 npm run build
 ```
 
-It generates CommonJS (in **dist/cjs** folder), ES Modules (in **dist/esm** folder), bundled and minified UMD (in **dist/umd** folder), as well as TypeScript declaration files (in **dist/types** folder).
+It generates the ES module (**index.mjs**) and CommonJS (**index.cjs**) versions, each with its TypeScript declarations.
+
+### Describe your change
+
+Add a [changeset](https://changesets.dev/) with the release type and a description for the changelog:
+
+```bash
+npx changeset
+```
 
 ### Try it before publishing
 
