@@ -10,7 +10,8 @@ on:
 
 jobs:
   changeset-check:
-    if: github.actor != 'dependabot[bot]'
+    # The release PR deletes the changesets, so it can never pass this check
+    if: github.actor != 'dependabot[bot]' && github.head_ref != 'changeset-release/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
